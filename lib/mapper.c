@@ -87,6 +87,8 @@ gigaflow_mapping_ctx_init(struct gigaflow_mapping_context* gf_map_ctx,
     }
     // clear this traversal's mapping
     memset(gf_map_ctx->has_mapping, 0, sizeof gf_map_ctx->has_mapping);
+    // clear this traversal's next tag
+    memset(gf_map_ctx->next_tags, 0, sizeof gf_map_ctx->next_tags);
     // clear this traversal mapping's priorities
     memset(gf_map_ctx->priorities, 0, sizeof gf_map_ctx->priorities);
     // initialize decoupler's variables
@@ -512,6 +514,10 @@ compose_one_gigaflow(struct gigaflow_xlate_context *gf_xlate_ctx,
     struct flow flow_with_next_table_id = 
         gf_xlate_ctx->individual_flows[curr_wildcard_i];
     flow_with_next_table_id.nw_tos = next_table_id;
+
+    /* Remember the tag this entry writes for hardware offload */
+    gf_map_ctx->next_tags[curr_gigaflow_table] = next_table_id;
+
     /* append to the table's action to write next-table ID */
     commit_odp_actions(&flow_with_next_table_id, 
                        &gf_map_ctx->accel_flows[curr_gigaflow_table], 

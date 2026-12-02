@@ -17,6 +17,8 @@
 
 #ifndef NETDEV_OFFLOAD_H
 #define NETDEV_OFFLOAD_H 1
+#define GF_TAG_DROP 254
+#define GF_TAG_OUTPUT 255
 
 #include "openvswitch/netdev.h"
 #include "openvswitch/types.h"
@@ -63,6 +65,12 @@ struct netdev_flow_dump {
     struct nl_dump *nl_dump;
 };
 
+
+struct gf_offload_info {
+    uint8_t next_tag;           /* the tag written by this entry to identify the next pipeline segment (254 for DROP, 255 for output )*/
+    bool is_gigaflow;
+};
+
 /* Flow offloading. */
 struct offload_info {
     ovs_be16 tp_dst_port; /* Destination port for tunnel in SET action */
@@ -80,7 +88,17 @@ struct offload_info {
     bool tc_modify_flow_deleted; /* Indicate the tc modify flow put success
                                   * to delete the original flow. */
     odp_port_t orig_in_port; /* Originating in_port for tnl flows. */
+
+    /* Gigaflow entry metadata. All zero for Megaflow */
+    struct gf_offload_info gf;
 };
+
+
+static inline bool
+gf_offload_is_terminal(const struct gf_offload_info *gf) 
+{
+    return gf->next_tag >= GF_TAG_DROP;
+}
 
 DECLARE_EXTERN_PER_THREAD_DATA(unsigned int, netdev_offload_thread_id);
 

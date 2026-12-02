@@ -359,6 +359,7 @@ struct dp_offload_flow_item {
     struct nlattr *actions;
     size_t actions_len;
     odp_port_t orig_in_port; /* Originating in_port for tnl flows. */
+    struct gf_offload_info gf;
 };
 
 struct dp_offload_flush_item {
@@ -2767,6 +2768,8 @@ dp_netdev_flow_offload_put(struct dp_offload_thread_item *item)
     uint32_t mark;
     int ret;
 
+    memset(&info, 0, sizeof info);
+
     if (flow->dead) {
         return -1;
     }
@@ -2797,7 +2800,7 @@ dp_netdev_flow_offload_put(struct dp_offload_thread_item *item)
     }
     info.flow_mark = mark;
     info.orig_in_port = offload->orig_in_port;
-
+    info.gf = offload->gf;
     port = netdev_ports_get(in_port, dpif_type_str);
     if (!port) {
         goto err_free;
@@ -3025,11 +3028,13 @@ log_netdev_flow_change(const struct dp_netdev_flow *flow,
     ds_destroy(&ds);
 }
 
+/* Acts as a wrapper that handles both normal flows and Gigaflows */
 static void
-queue_netdev_flow_put(struct dp_netdev_pmd_thread *pmd,
-                      struct dp_netdev_flow *flow, struct match *match,
-                      const struct nlattr *actions, size_t actions_len,
-                      odp_port_t orig_in_port, int op)
+queue_netdev_flow_put__(struct dp_netdev_pmd_thread *pmd,
+                        struct dp_netdev_flow *flow, struct match *match,
+                        const struct nlattr *actions, size_t actions_len,
+                        odp_port_t orig_in_port, int op,
+                        const struct gf_offload_info *gf) 
 {
     struct dp_offload_thread_item *item;
     struct dp_offload_flow_item *flow_offload;
@@ -3046,8 +3051,38 @@ queue_netdev_flow_put(struct dp_netdev_pmd_thread *pmd,
     flow_offload->actions_len = actions_len;
     flow_offload->orig_in_port = orig_in_port;
 
+    if (gf) {
+        flow_offload->gf = *gf;
+    }
+
     item->timestamp = pmd->ctx.now;
     dp_netdev_offload_flow_enqueue(item);
+
+}
+
+static void
+queue_netdev_flow_put(struct dp_netdev_pmd_thread *pmd,
+                      struct dp_netdev_flow *flow, struct match *match,
+                      const struct nlattr *actions, size_t actions_len,
+                      odp_port_t orig_in_port, int op)
+{
+    queue_netdev_flow_put__(pmd, flow, match, actions, actions_len, 
+                            orig_in_port, op, NULL);
+}
+
+static void
+queue_netdev_gigaflow_put(struct dp_netdev_pmd_thread *pmd,
+                          struct dp_netdev_flow *flow, struct match *match,
+                          const struct nlattr *actions, size_t actions_len,
+                          odp_port_t orig_in_port, uint8_t next_tag) 
+{
+    const struct gf_offload_info gf = {
+        .is_gigaflow = true,
+        .next_tag = next_tag,
+    };
+
+    queue_netdev_flow_put__(pmd, flow, match, actions, actions_len,
+                            orig_in_port, DP_NETDEV_FLOW_OFFLOAD_OP_ADD, &gf);
 }
 
 static void
@@ -3929,9 +3964,36 @@ dp_netdev_get_mega_ufid(const struct match *match, ovs_u128 *mega_ufid)
 
     for (i = 0; i < sizeof(struct flow); i++) {
         ((uint8_t *)&masked_flow)[i] = ((uint8_t *)&match->flow)[i] &
-                                       ((uint8_t *)&match->wc)[i];
+                                       ((uint8_t *)&match->wc.masks)[i];
     }
     odp_flow_key_hash(&masked_flow, sizeof masked_flow, mega_ufid);
+}
+
+/* Make sure every gigaflow entry has a unique hash, so two flows don't get the same hardware entry */
+static void
+dp_netdev_get_gigaflow_ufid(const struct match *match, 
+                        const struct nlattr *actions,
+                        size_t actions_len, ovs_u128 *ufid) 
+{
+    uint64_t stub[2048 / 8];
+    struct flow masked_flow;
+    struct ofpbuf buf;
+    size_t i;
+    for (i = 0; i < sizeof(struct flow); i++) {
+        ((uint8_t *)&masked_flow)[i] =
+            ((uint8_t *)&match->flow)[i] &
+            ((uint8_t *)&match->wc.masks)[i];
+    }
+    
+    ofpbuf_use_stub(&buf, stub, sizeof stub);
+    ofpbuf_put(&buf, &masked_flow, sizeof masked_flow);
+    ofpbuf_put(&buf, &match->wc.masks, sizeof match->wc.masks);
+    ofpbuf_put(&buf, &match->table_id, sizeof match->table_id);
+    ofpbuf_put(&buf, &match->gf_priority, sizeof match->gf_priority);
+    ofpbuf_put(&buf, actions, actions_len);
+
+    hash_bytes128(buf.data, buf.size, 0, ufid);
+    ofpbuf_uninit(&buf);
 }
 
 static uint64_t
@@ -4300,7 +4362,10 @@ dp_netdev_flow_add_gigaflow(struct dp_netdev_pmd_thread *pmd,
                                                   acts_len);
         ovsrcu_set(&giga_flows[k]->actions, dp_netdev_acts);
 
-        dp_netdev_get_mega_ufid(&giga_flow_matches[k], 
+        // hash: masked flow, wildcard mask, gigaflow stage, gigaflow priority, and ODP actions 
+        dp_netdev_get_gigaflow_ufid(&giga_flow_matches[k], 
+                                (const struct nlattr *) acts_data,
+                                acts_len,
                                 CONST_CAST(ovs_u128 *, &giga_flows[k]->mega_ufid));
         netdev_flow_key_init_masked(&giga_flows[k]->cr.flow, &giga_flow_matches[k].flow, 
                                     &giga_flow_masks[k]);
@@ -4342,10 +4407,10 @@ dp_netdev_flow_add_gigaflow(struct dp_netdev_pmd_thread *pmd,
 
         if (offload_gigaflow) {
             /* offload Gigaflow flows to hardware if available */
-            queue_netdev_flow_put(pmd, giga_flows[k], &giga_flow_matches[k], 
+            queue_netdev_gigaflow_put(pmd, giga_flows[k], &giga_flow_matches[k], 
                                   (const struct nlattr *)acts_data, 
                                   acts_len, orig_in_port, 
-                                  DP_NETDEV_FLOW_OFFLOAD_OP_ADD);
+                                  gf_map_ctx->next_tags[k]);
         }
 
         /* increment this Gigaflow table's cache occupancy */
@@ -4407,9 +4472,13 @@ flow_put_on_pmd(struct dp_netdev_pmd_thread *pmd,
             old_actions = dp_netdev_flow_get_actions(netdev_flow);
             ovsrcu_set(&netdev_flow->actions, new_actions);
 
-            queue_netdev_flow_put(pmd, netdev_flow, match,
+            /* Prevent Megaflow modifications from reaching hardware */
+            if (!pmd->dp->gf_config->offload_gigaflow) {
+                 queue_netdev_flow_put(pmd, netdev_flow, match,
                                   put->actions, put->actions_len, ODPP_NONE,
                                   DP_NETDEV_FLOW_OFFLOAD_OP_MOD);
+            }
+           
             log_netdev_flow_change(netdev_flow, match, old_actions,
                                    put->actions, put->actions_len);
 

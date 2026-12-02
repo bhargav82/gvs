@@ -2465,6 +2465,11 @@ netdev_offload_dpdk_flow_put(struct netdev *netdev, struct match *match,
     bool modification = false;
     int ret;
 
+    if (info->gf.is_gigaflow) {
+        /* Gigaflow entries are partial pipeline segments
+         * Translation is not yet implemented */
+        return EOPNOTSUPP;
+    }
     /*
      * If an old rte_flow exists, it means it's a flow modification.
      * Here destroy the old rte flow first before adding a new one.

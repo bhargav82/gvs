@@ -1,0 +1,64 @@
+AT_BANNER([gigaflow])
+
+dnl Gigaflow hardware-offload contract, checked through the dummy offload
+dnl provider (no hardware needed).  The pipeline below is mapped into two
+dnl Gigaflow entries per traversal:
+dnl   E0: OpenFlow tables 0-1 (match nw_src/nw_dst), start tag 0, next tag 2
+dnl   E1: OpenFlow tables 2-3 (match L4 ports),      start tag 2, terminal
+dnl A second source address creates a new E0 and reuses (does not re-offload)
+dnl the shared E1.
+AT_SETUP([gigaflow - offload contract])
+AT_KEYWORDS([gigaflow offload])
+OVS_VSWITCHD_START(
+  [add-port br0 p1 -- set interface p1 type=dummy ofport_request=1 -- \
+   add-port br0 p2 -- set interface p2 type=dummy ofport_request=2 -- \
+   set Open_vSwitch . other_config:gigaflow-enable=true \
+                     other_config:gigaflow-lookup-enable=true \
+                     other_config:gigaflow-offload=true])
+AT_CHECK([ovs-appctl vlog/set dpif_netdev:file:dbg netdev_dummy:file:dbg])
+AT_CHECK([ovs-vsctl set Open_vSwitch . other_config:hw-offload=true])
+OVS_WAIT_UNTIL([grep "netdev: Flow API Enabled" ovs-vswitchd.log])
+
+AT_DATA([flows.txt], [dnl
+table=0,priority=10,ip,nw_src=10.0.0.1,actions=resubmit(,1)
+table=0,priority=10,ip,nw_src=10.0.0.3,actions=resubmit(,1)
+table=1,priority=10,ip,nw_src=10.0.0.0/24,nw_dst=10.0.0.2,actions=resubmit(,2)
+table=2,priority=10,tcp,tp_dst=80,actions=resubmit(,3)
+table=3,priority=10,tcp,tp_src=1234,tp_dst=80,actions=output:2
+])
+AT_CHECK([ovs-ofctl add-flows br0 flows.txt])
+
+m4_define([GF_PKT], [in_port(1),eth(src=50:54:00:00:00:01,dst=50:54:00:00:00:02),eth_type(0x0800),ipv4(src=$1,dst=10.0.0.2,proto=6,tos=0,ttl=64,frag=no),tcp(src=1234,dst=80)])
+
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'GF_PKT([10.0.0.1])'])
+OVS_WAIT_UNTIL([test `grep -c 'p1: flow put.*gigaflow:' ovs-vswitchd.log` -ge 2])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'GF_PKT([10.0.0.3])'])
+OVS_WAIT_UNTIL([test `grep -c 'p1: flow put.*gigaflow:' ovs-vswitchd.log` -ge 3])
+
+dnl Every offload of a p1 flow is a Gigaflow entry (no Megaflow offload),
+dnl with its stage, priority and tags.
+AT_CHECK([grep 'p1: flow put' ovs-vswitchd.log | dnl
+          sed 's/.*flow put/flow put/; s/ufid:[[^ ]]* //; s/, mark: [[0-9]]*//'],
+         [0], [dnl
+flow put[[create]]: flow match: ip,in_port=1,vlan_tci=0x0000/0x1fff,nw_src=10.0.0.1,nw_dst=10.0.0.2,nw_tos=0,nw_ecn=0, gigaflow: stage 6 priority 2 start_tag 0 next_tag 2
+flow put[[create]]: flow match: tcp,in_port=1,vlan_tci=0x0000/0x1fff,nw_tos=0,nw_ecn=2,tp_src=1234,tp_dst=80, gigaflow: stage 7 priority 2 start_tag 2 next_tag 255 (terminal)
+flow put[[create]]: flow match: ip,in_port=1,vlan_tci=0x0000/0x1fff,nw_src=10.0.0.3,nw_dst=10.0.0.2,nw_tos=0,nw_ecn=0, gigaflow: stage 6 priority 2 start_tag 0 next_tag 2
+])
+
+dnl Each entry has its own ufid and its own mark.
+AT_CHECK([grep 'p1: flow put' ovs-vswitchd.log | sed 's/.*ufid:\([[^ ]]*\) .*/\1/' | sort -u | wc -l], [0], [3
+])
+AT_CHECK([grep 'p1: flow put' ovs-vswitchd.log | sed 's/.*, mark: \([[0-9]]*\).*/\1/' | sort -u | wc -l], [0], [3
+])
+
+dnl Changing the output port makes the revalidator modify the Megaflows
+dnl (DPIF_FP_MODIFY).  With gigaflow-offload=true that must not offload them.
+AT_CHECK([ovs-ofctl mod-flows br0 'table=3,tcp,tp_src=1234,tp_dst=80,actions=output:1'])
+AT_CHECK([ovs-appctl revalidator/wait])
+OVS_WAIT_UNTIL([grep -q 'flow_mod:' ovs-vswitchd.log])
+AT_CHECK([ovs-appctl revalidator/wait])
+AT_CHECK([grep 'flow put' ovs-vswitchd.log | grep 'in_port=1' | grep -vc 'gigaflow:'], [1], [0
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP

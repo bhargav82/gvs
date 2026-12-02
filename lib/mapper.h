@@ -135,6 +135,7 @@ struct gigaflow_mapping_context {
     struct ofpbuf accel_odp_actions[GIGAFLOW_TABLES_LIMIT];           /* odp actions for each Gigaflow entry */
     uint64_t accel_odp_actions_stubs[GIGAFLOW_TABLES_LIMIT][512 / 8]; /* action stubs required to commit odp actions */
     bool has_mapping[GIGAFLOW_TABLES_LIMIT];                          /* was mapping written for this gigaflow table or not? */
+    uint8_t next_tags[GIGAFLOW_TABLES_LIMIT];                         /* carry next stage information through context */
     uint32_t priorities[GIGAFLOW_TABLES_LIMIT];                       /* priorities for each Gigaflow entry */
     struct gf_table_mapping debug_mappings[GIGAFLOW_TABLES_LIMIT];    /* for debugging: readable mapped tables in map_out* */
     uint32_t decoupled_traversal_indices[SLOW_PATH_TRAVERSAL_LIMIT];  /* indices of traversal where decoupling is possible */

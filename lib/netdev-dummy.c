@@ -1541,6 +1541,20 @@ netdev_dummy_flow_put(struct netdev *netdev, struct match *match,
         match_format(match, NULL, &ds, OFP_DEFAULT_PRIORITY);
         ds_put_format(&ds, ", mark: %"PRIu32, info->flow_mark);
 
+        if (info->gf.is_gigaflow) {
+            ds_put_format(&ds,
+                          ", gigaflow: stage %"PRIu32
+                          " priority %"PRIu32
+                          " start_tag %"PRIu8
+                          " next_tag %"PRIu8"%s",
+                          match->table_id,
+                          match->gf_priority,
+                          match->flow.nw_tos,
+                          info->gf.next_tag,
+                          gf_offload_is_terminal(&info->gf)
+                          ? " (terminal)" : "");
+        }
+
         VLOG_DBG("%s", ds_cstr(&ds));
         ds_destroy(&ds);
     }
