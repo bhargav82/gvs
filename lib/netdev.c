@@ -151,7 +151,7 @@ netdev_initialize(void)
         netdev_register_provider(&netdev_tap_class);
         netdev_vport_tunnel_register();
 
-        VLOG_INFO("netdev-initialize at this point");
+        // VLOG_INFO("netdev-initialize at this point");
         // netdev_register_flow_api_provider(&netdev_offload_tc);
         if (netdev_p4sdnet_is_flow_api_enabled()) {
             netdev_register_flow_api_provider(&netdev_offload_dpdk_p4sdnet);
