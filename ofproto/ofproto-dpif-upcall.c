@@ -1208,7 +1208,7 @@ upcall_xlate(struct udpif *udpif, struct upcall *upcall,
     struct dpif_flow_stats stats;
     enum xlate_error xerr;
     struct xlate_in xin;
-    // struct ds output;
+    struct ds output;
 
     stats.n_packets = 1;
     stats.n_bytes = dp_packet_size(upcall->packet);
@@ -1246,7 +1246,9 @@ upcall_xlate(struct udpif *udpif, struct upcall *upcall,
 
     xerr = xlate_actions(&xin, &upcall->xout);
     /* save xlate_error for later use in Gigaflow */
-    upcall->gf_xlate_ctx->xlate_error = xerr;
+    if (upcall->gf_xlate_ctx) {
+        upcall->gf_xlate_ctx->xlate_error = xerr;
+    }
 
     /* Translate again and log the ofproto trace for
      * these two error types. */
@@ -1257,11 +1259,11 @@ upcall_xlate(struct udpif *udpif, struct upcall *upcall,
         /* This is a huge log, so be conservative. */
         if (!VLOG_DROP_WARN(&rll)) {
             /* Gigaflow is throwing error on this, so we are commenting this out */
-            // ds_init(&output);
-            // ofproto_trace(upcall->ofproto, upcall->flow,
-            //               upcall->packet, NULL, 0, NULL, &output);
-            // VLOG_WARN("%s", ds_cstr(&output));
-            // ds_destroy(&output);
+            ds_init(&output);
+            ofproto_trace(upcall->ofproto, upcall->flow,
+                          upcall->packet, NULL, 0, NULL, &output);
+            VLOG_WARN("%s", ds_cstr(&output));
+            ds_destroy(&output);
 
             VLOG_WARN("Upcall Error: XLATE_RECURSION_TOO_DEEP or XLATE_TOO_MANY_RESUBMITS");
         }
@@ -2156,9 +2158,11 @@ xlate_key(struct udpif *udpif, const struct nlattr *key, unsigned int len,
     struct xlate_in xin;
     int error;
 
-    struct gigaflow_xlate_context gf_xlate_ctx;
-    gigaflow_xlate_ctx_init(&gf_xlate_ctx);
-    xin.gf_xlate_ctx = &gf_xlate_ctx;
+    // local Gigaflow context and its initialization are removed
+    // struct gigaflow_xlate_context gf_xlate_ctx;
+    // gigaflow_xlate_ctx_init(&gf_xlate_ctx);
+    // xin.gf_xlate_ctx = &gf_xlate_ctx;
+
 
     fitness = odp_flow_key_to_flow(key, len, &ctx->flow, NULL);
     if (fitness == ODP_FIT_ERROR) {

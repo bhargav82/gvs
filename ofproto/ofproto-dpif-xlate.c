@@ -4471,14 +4471,18 @@ xlate_table_action(struct xlate_ctx *ctx, ofp_port_t in_port, uint8_t table_id,
         // save flow before this table lookup
         gigaflow_xlate_ctx_insert_current_flow(ctx->xin->gf_xlate_ctx, ctx->xin->flow);
         // send an invidual table wildcard for table lookup
+        // perserves normal OVS lookup when Gigaflow is not active
         rule = rule_dpif_lookup_from_table(ctx->xbridge->ofproto,
-                                           ctx->xin->tables_version,
-                                           &ctx->xin->flow, 
-                                           gigaflow_xlate_ctx_get_current_wildcard(ctx->xin->gf_xlate_ctx),
-                                           ctx->xin->resubmit_stats,
-                                           &ctx->table_id, in_port,
-                                           may_packet_in, honor_table_miss,
-                                           ctx->xin->xcache);
+                                    ctx->xin->tables_version,
+                                    &ctx->xin->flow,
+                                    ctx->xin->gf_xlate_ctx
+                                        ? gigaflow_xlate_ctx_get_current_wildcard(
+                                            ctx->xin->gf_xlate_ctx)
+                                        : ctx->wc,
+                                    ctx->xin->resubmit_stats,
+                                    &ctx->table_id, in_port,
+                                    may_packet_in, honor_table_miss,
+                                    ctx->xin->xcache);
         // save this table's ID
         gigaflow_xlate_ctx_insert_current_table_id(ctx->xin->gf_xlate_ctx, ctx->table_id);
         // update the Megaflow wildcard using this table's wildcard
@@ -6914,8 +6918,12 @@ do_xlate_actions(const struct ofpact *ofpacts, size_t ofpacts_len,
     struct flow *flow = &ctx->xin->flow;
     const struct ofpact *a;
 
-    /* point the current table's wildcard */ 
-    struct flow_wildcards *current_wildcard = gigaflow_xlate_ctx_get_prev_wildcard(ctx->xin->gf_xlate_ctx);
+    /* Wildcard of the table whose actions are being translated.  With no
+     * Gigaflow context, alias the Megaflow wildcard: every write through
+     * 'current_wildcard' below repeats a write to 'wc', so this is a no-op. */
+    struct flow_wildcards *current_wildcard = ctx->xin->gf_xlate_ctx
+        ? gigaflow_xlate_ctx_get_prev_wildcard(ctx->xin->gf_xlate_ctx)
+        : wc;
 
     /* dl_type already in the mask, not set below. */
 
@@ -6968,11 +6976,30 @@ do_xlate_actions(const struct ofpact *ofpacts, size_t ofpacts_len,
                make sure we don't send the packet back to the input port */ 
             output_openflow_port = ofpact_get_OUTPUT(a)->port;
 
+            // Certain actions can reference special ports that don't coincide with an ODP port number
             if (output_openflow_port != ctx->xin->flow.in_port.ofp_port) {
-                /* the output action needs to be explicitly added to our current actions */ 
-                const struct xport *xport = get_ofp_port(ctx->xbridge, output_openflow_port);
-                gigaflow_xlate_ctx_set_output_odp_port(ctx->xin->gf_xlate_ctx, xport->odp_port);
+                /* the output action needs to be explicitly added to our current actions */
+                const struct xport *xport =
+                    get_ofp_port(ctx->xbridge, output_openflow_port);
+
+                if (xport) {
+                    gigaflow_xlate_ctx_set_output_odp_port(
+                        ctx->xin->gf_xlate_ctx,
+                        xport->odp_port);
+                } else {
+                    /* NORMAL, FLOOD, ALL, IN_PORT, CONTROLLER: no single ODP
+                    * output port to cache. */
+                    // prevents Gigaflow from mapping a traversal whose output cannot be represented by one specific ODP port
+                    gigaflow_xlate_ctx_mark_ineligible(
+                        ctx->xin->gf_xlate_ctx);
+                }
             }
+
+            // if (output_openflow_port != ctx->xin->flow.in_port.ofp_port) {
+            //     /* the output action needs to be explicitly added to our current actions */ 
+            //     const struct xport *xport = get_ofp_port(ctx->xbridge, output_openflow_port);
+            //     gigaflow_xlate_ctx_set_output_odp_port(ctx->xin->gf_xlate_ctx, xport->odp_port);
+            // }
             
             xlate_output_action(ctx, output_openflow_port,
                                  ofpact_get_OUTPUT(a)->max_len, true, last,
@@ -7421,6 +7448,7 @@ xlate_in_init(struct xlate_in *xin, struct ofproto_dpif *ofproto,
 
     /* Do recirc lookup. */
     xin->frozen_state = NULL;
+    xin->gf_xlate_ctx = NULL;
     if (flow->recirc_id) {
         const struct recirc_id_node *node
             = recirc_id_node_find(flow->recirc_id);
@@ -7594,9 +7622,15 @@ xlate_wc_init(struct xlate_ctx *ctx)
     tnl_wc_init(&ctx->xin->flow, ctx->wc);
 
     /* do the above initialization for all the individual wildcards */ 
-    struct flow_wildcards *individual_wildcards = ctx->xin->gf_xlate_ctx->individual_wcs;
-    for (int i=0; i<SLOW_PATH_TRAVERSAL_LIMIT; i++) {
+    /* only initializes individual Gigaflow wildcards when a Gigaflow context exists */
+    struct gigaflow_xlate_context *gf_ctx = ctx->xin->gf_xlate_ctx;
+
+    struct flow_wildcards *individual_wildcards = gf_ctx ? gf_ctx->individual_wcs : NULL;
+
+    for (int i = 0; gf_ctx && i < SLOW_PATH_TRAVERSAL_LIMIT; i++) {
+
         flow_wildcards_init_catchall(&individual_wildcards[i]);
+
 
         /* Some fields we consider to always be examined. */
         WC_MASK_FIELD(&individual_wildcards[i], packet_type);
@@ -7691,7 +7725,11 @@ xlate_wc_finish(struct xlate_ctx *ctx)
         }
     }
 
-    struct flow_wildcards *individual_wildcards = ctx->xin->gf_xlate_ctx->individual_wcs;
+    
+    struct flow_wildcards *individual_wildcards =
+        ctx->xin->gf_xlate_ctx
+            ? ctx->xin->gf_xlate_ctx->individual_wcs
+            : NULL;
 
     /* Run the above code on individual wildcards as well */ 
     for (int k=0; k<gigaflow_xlate_ctx_get_lookedup_tables_cnt(ctx->xin->gf_xlate_ctx); k++) {
@@ -7986,11 +8024,19 @@ xlate_actions(struct xlate_in *xin, struct xlate_out *xout)
         /* save flow before this table lookup */ 
         gigaflow_xlate_ctx_insert_current_flow(ctx.xin->gf_xlate_ctx, ctx.xin->flow);
         /* send an invidual table wildcard for table lookup */
+        /* initial table lookup still works even on null ctx */
         ctx.rule = rule_dpif_lookup_from_table(
-            ctx.xbridge->ofproto, ctx.xin->tables_version, flow, 
-            gigaflow_xlate_ctx_get_current_wildcard(ctx.xin->gf_xlate_ctx),
-            ctx.xin->resubmit_stats, &ctx.table_id,
-            flow->in_port.ofp_port, true, true, ctx.xin->xcache);
+            ctx.xbridge->ofproto,
+            ctx.xin->tables_version,
+            flow,
+            ctx.xin->gf_xlate_ctx
+                ? gigaflow_xlate_ctx_get_current_wildcard(
+                    ctx.xin->gf_xlate_ctx)
+                : ctx.wc,
+            ctx.xin->resubmit_stats,
+            &ctx.table_id, flow->in_port.ofp_port,
+            true, true, ctx.xin->xcache);
+
         /* save this table's ID */
         gigaflow_xlate_ctx_insert_current_table_id(ctx.xin->gf_xlate_ctx, ctx.table_id);
         /* update the Megaflow wildcard using this table's wildcard */

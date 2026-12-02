@@ -22,10 +22,15 @@
 #include <config.h>
 #include "mapper.h"
 
+// last array slot is reserved for the final output flow and table ID
+#define GF_LAST_LOOKUP_SLOT (SLOW_PATH_TRAVERSAL_LIMIT - 1)
+
 VLOG_DEFINE_THIS_MODULE(mapper);
 
 void gigaflow_xlate_ctx_init(struct gigaflow_xlate_context* gf_xlate_ctx) {
     gf_xlate_ctx->xlate_error = XLATE_OK;
+    // ineligible flag for entries that cannot be offloaded
+    gf_xlate_ctx->ineligible = false;
     // init tables looked up to zero
     gf_xlate_ctx->tables_looked_up_in_upcall = 0;
     gf_xlate_ctx->ptables_looked_up_in_upcall = 
@@ -101,6 +106,15 @@ gigaflow_mapping_ctx_init(struct gigaflow_mapping_context* gf_map_ctx,
     gf_map_ctx->unique_mapping_hash = 0;
 }
 
+// checks whether gf_xlate_ctx is non-NULL before accessing it
+void
+gigaflow_xlate_ctx_mark_ineligible(struct gigaflow_xlate_context *gf_xlate_ctx)
+{
+    if (gf_xlate_ctx) {
+        gf_xlate_ctx->ineligible = true;
+    }
+}
+
 void 
 gigaflow_mapping_ctx_assign_mapping(struct gigaflow_xlate_context *gf_xlate_ctx,
                                     struct gigaflow_mapping_context* gf_map_ctx,
@@ -163,10 +177,17 @@ gigaflow_mapping_ctx_uninit(struct gigaflow_mapping_context* gf_map_ctx)
 
 void 
 gigaflow_xlate_ctx_insert_current_flow(struct gigaflow_xlate_context* gf_xlate_ctx, 
-                                       struct flow this_flow)
+                                       struct flow this_flow)                                      
 {
+    // check for a null-context
+    if (!gf_xlate_ctx) {
+        return;
+    }
+
+    // use the counter stored directly in the context
+    uint32_t tables_looked_up = gf_xlate_ctx->tables_looked_up_in_upcall;
+
     // copy the flow representation going into this table before the lookup
-    uint32_t tables_looked_up = *(gf_xlate_ctx->ptables_looked_up_in_upcall);
     gf_xlate_ctx->individual_flows[tables_looked_up] = this_flow;
 }
 
@@ -174,23 +195,50 @@ void
 gigaflow_xlate_ctx_insert_current_table_id(struct gigaflow_xlate_context* gf_xlate_ctx, 
                                            uint8_t this_table_id)
 {
+    // check for null-context
+    if (!gf_xlate_ctx) {
+        return;
+    }
+
     // save table ID that's being looked up
-    uint32_t tables_looked_up = *(gf_xlate_ctx->ptables_looked_up_in_upcall);
+    uint32_t tables_looked_up = gf_xlate_ctx->tables_looked_up_in_upcall;
     gf_xlate_ctx->table_traversal_order[tables_looked_up] = this_table_id;
 }
 
 struct flow_wildcards* 
 gigaflow_xlate_ctx_get_current_wildcard(struct gigaflow_xlate_context* gf_xlate_ctx)
 {
-    uint32_t tables_looked_up = *(gf_xlate_ctx->ptables_looked_up_in_upcall);
+    // check for null-context
+    if (!gf_xlate_ctx) {
+        return NULL;
+    }
+    uint32_t tables_looked_up = gf_xlate_ctx->tables_looked_up_in_upcall;
+
+    // check whether lookup counter reached maximum usable slot
+    if (tables_looked_up >= GF_LAST_LOOKUP_SLOT) {
+        gf_xlate_ctx->ineligible = true;
+
+        // reuse the reserved final slot as temporary scratch storage if the traversal exceeds the supported length
+        flow_wildcards_init_catchall(
+            &gf_xlate_ctx->individual_wcs[GF_LAST_LOOKUP_SLOT]);
+
+        return &gf_xlate_ctx->individual_wcs[GF_LAST_LOOKUP_SLOT];
+    }
+
     return &gf_xlate_ctx->individual_wcs[tables_looked_up];
 }
 
 struct flow_wildcards* 
 gigaflow_xlate_ctx_get_prev_wildcard(struct gigaflow_xlate_context* gf_xlate_ctx) 
 {
-    uint32_t tables_looked_up = *(gf_xlate_ctx->ptables_looked_up_in_upcall);
-    return &gf_xlate_ctx->individual_wcs[tables_looked_up-1];
+    if (!gf_xlate_ctx) {
+        return NULL;
+    }
+
+    uint32_t tables_looked_up = gf_xlate_ctx->tables_looked_up_in_upcall;
+    
+    // guard against potential underflow
+    return &gf_xlate_ctx->individual_wcs[tables_looked_up ? tables_looked_up - 1 : 0];
 }
 
 void 
@@ -199,9 +247,15 @@ gigaflow_xlate_ctx_update_megaflow_wildcard(struct gigaflow_xlate_context* gf_xl
 {
     // get 64-bit pointers to each of the wildcards
     const uint64_t *individual_wc_u64;
-    uint32_t tables_looked_up = *(gf_xlate_ctx->ptables_looked_up_in_upcall);
-    individual_wc_u64 = (const uint64_t *) 
-        &gf_xlate_ctx->individual_wcs[tables_looked_up].masks;
+
+    if (!gf_xlate_ctx) {
+        return;
+    }
+
+    uint32_t tables_looked_up = gf_xlate_ctx->tables_looked_up_in_upcall;
+
+    individual_wc_u64 = (const uint64_t *)
+    &gf_xlate_ctx->individual_wcs[tables_looked_up].masks;
     uint64_t *upcall_wc_u64 = (uint64_t *) &megaflow_wildcards->masks;
     // bitwise OR the wildcards to get Megaflow up-to-date
     for (size_t i = 0; i < FLOW_U64S; i++) {
@@ -212,20 +266,31 @@ gigaflow_xlate_ctx_update_megaflow_wildcard(struct gigaflow_xlate_context* gf_xl
 void 
 gigaflow_xlate_ctx_increment_lookedup_tables_cnt(struct gigaflow_xlate_context* gf_xlate_ctx)
 {
-    gf_xlate_ctx->tables_looked_up_in_upcall++;
+    if (!gf_xlate_ctx) {
+        return;
+    }
+
+    // guard against potential integer and gigaflow table overflow
+    if (gf_xlate_ctx->tables_looked_up_in_upcall < GF_LAST_LOOKUP_SLOT) {
+        gf_xlate_ctx->tables_looked_up_in_upcall++;
+    } else {
+        gf_xlate_ctx->ineligible = true;
+    }
 }
 
 uint32_t 
 gigaflow_xlate_ctx_get_lookedup_tables_cnt(struct gigaflow_xlate_context* gf_xlate_ctx) 
 {
-    return gf_xlate_ctx->tables_looked_up_in_upcall;
+    return gf_xlate_ctx ? gf_xlate_ctx->tables_looked_up_in_upcall : 0;
 }
 
 void
 gigaflow_xlate_ctx_set_output_odp_port(struct gigaflow_xlate_context* gf_xlate_ctx, 
                                        odp_port_t output_port)
 {
-    gf_xlate_ctx->final_output_odp_port = output_port;
+    if (gf_xlate_ctx) {
+        gf_xlate_ctx->final_output_odp_port = output_port;
+    }
 }
 
 void 
@@ -1360,9 +1425,9 @@ map_traversal_to_gigaflow(struct gigaflow_xlate_context *gf_xlate_ctx,
                           struct pmd_perf_stats *stats)
 {
 
-    /* no need to map if there was an error in translation 
-       this happens for recursion too deep during resubmissions */
-    if (gf_xlate_ctx->xlate_error != XLATE_OK) {
+    /* no need to map if there was an error in translation or traversal is marked 
+       ineligible this happens for recursion too deep during resubmissions */
+    if (gf_xlate_ctx->xlate_error != XLATE_OK || gf_xlate_ctx->ineligible) {
         gf_map_ctx->map_out = get_empty_mapper_out();
         gf_map_ctx->mapped_cnt = 0;
         return;

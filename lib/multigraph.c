@@ -91,8 +91,12 @@ multigraph_destroy(struct layered_multigraph *lm)
         free(lmn);
     }
     hmap_destroy(&lm->nodes);
-    lm_node_destroy(lm->source);
-    lm_node_destroy(lm->sink);
+
+    // remove double free since lm source and since were free'd above
+    lm->source = NULL;
+    lm->sink = NULL;
+    // lm_node_destroy(lm->source);
+    // lm_node_destroy(lm->sink);
     lm->node_count = 0;
     lm->edge_count = 0;
 }

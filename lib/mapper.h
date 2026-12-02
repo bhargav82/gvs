@@ -118,6 +118,7 @@ struct gigaflow_xlate_context {
     uint32_t *ptables_looked_up_in_upcall;                            /* pointer to tables_looked_up_in_upcall */
     uint32_t table_traversal_order[SLOW_PATH_TRAVERSAL_LIMIT];        /* table traversal order for an upcall */
     odp_port_t final_output_odp_port;                                 /* output odp_port_t if the upcall results in output port */
+    bool ineligible;                                                  /* tracks whether the current traversal can be mapped */
 };
 
 /* Mapping-level context: Gigaflow needs these variables to determine
@@ -155,6 +156,11 @@ void gigaflow_xlate_ctx_init(struct gigaflow_xlate_context* gf_xlate_ctx);
 void 
 gigaflow_xlate_ctx_insert_current_flow(struct gigaflow_xlate_context* gf_xlate_ctx, 
                                        struct flow this_flow);
+
+/* update ineligible flag for a traversal */
+void
+gigaflow_xlate_ctx_mark_ineligible(
+    struct gigaflow_xlate_context *gf_xlate_ctx);
 
 /* insert flow wildcard after a lookup in the current slow path table
  * into its current slow in the context */
