@@ -23,6 +23,7 @@
 
 #include "cmap.h"
 #include "dpif-netdev.h"
+#include "gigaflow-offload.h"
 #include "netdev-offload-provider.h"
 #include "netdev-provider.h"
 #include "netdev-vport.h"
@@ -87,6 +88,15 @@ struct netdev_offload_dpdk_data {
     struct cmap ufid_to_rte_flow;
     uint64_t *rte_flow_counters;
     struct ovs_mutex map_lock;
+
+    /* Gigaflow default rules of this port (gf_hw_infra_rules()), installed
+     * with its first Gigaflow entry. */
+    struct ovs_mutex gf_lock;
+    struct rte_flow *gf_rules[GF_HW_MAX_INFRA_RULES] OVS_GUARDED_BY(gf_lock);
+    size_t n_gf_rules OVS_GUARDED_BY(gf_lock);
+    uint8_t gf_n_stages OVS_GUARDED_BY(gf_lock);  /* 0: not installed. */
+    bool gf_failed OVS_GUARDED_BY(gf_lock);       /* Until the next flush. */
+    unsigned int gf_creation_tid OVS_GUARDED_BY(gf_lock);
 };
 
 /* Gigaflow tables available for P4SDNet offload */
@@ -186,6 +196,7 @@ offload_data_init(struct netdev *netdev)
 
     data = xzalloc(sizeof *data);
     ovs_mutex_init(&data->map_lock);
+    ovs_mutex_init(&data->gf_lock);
     cmap_init(&data->ufid_to_rte_flow);
     data->rte_flow_counters = xcalloc(netdev_offload_thread_nb(),
                                       sizeof *data->rte_flow_counters);
@@ -199,6 +210,7 @@ static void
 offload_data_destroy__(struct netdev_offload_dpdk_data *data)
 {
     ovs_mutex_destroy(&data->map_lock);
+    ovs_mutex_destroy(&data->gf_lock);
     free(data->rte_flow_counters);
     free(data);
 }
@@ -744,6 +756,21 @@ dump_flow_pattern(struct ds *s,
                               ntohl(*key_spec), ntohl(*key_mask), 0);
         }
         ds_put_cstr(s, "/ ");
+    } else if (item->type == RTE_FLOW_ITEM_TYPE_TAG) {
+        const struct rte_flow_item_tag *tag_spec = item->spec;
+        const struct rte_flow_item_tag *tag_mask = item->mask;
+
+        ds_put_cstr(s, "tag ");
+        if (tag_spec) {
+            if (!tag_mask) {
+                tag_mask = &rte_flow_item_tag_mask;
+            }
+            DUMP_PATTERN_ITEM(tag_mask->index, false, "index", "%"PRIu8,
+                              tag_spec->index, tag_mask->index, 0);
+            DUMP_PATTERN_ITEM(tag_mask->data, false, "data", "0x%"PRIx32,
+                              tag_spec->data, tag_mask->data, 0);
+        }
+        ds_put_cstr(s, "/ ");
     } else {
         ds_put_format(s, "unknown rte flow pattern (%d)\n", item->type);
     }
@@ -962,6 +989,15 @@ dump_flow_action(struct ds *s, struct ds *s_extra,
         ds_put_cstr(s, "jump ");
         if (jump) {
             ds_put_format(s, "group %"PRIu32" ", jump->group);
+        }
+        ds_put_cstr(s, "/ ");
+    } else if (actions->type == RTE_FLOW_ACTION_TYPE_SET_TAG) {
+        const struct rte_flow_action_set_tag *set_tag = actions->conf;
+
+        ds_put_cstr(s, "set_tag ");
+        if (set_tag) {
+            ds_put_format(s, "index %"PRIu8" data 0x%"PRIx32" mask 0x%"PRIx32
+                          " ", set_tag->index, set_tag->data, set_tag->mask);
         }
         ds_put_cstr(s, "/ ");
     } else {
@@ -2382,6 +2418,320 @@ out:
     return flows_data;
 }
 
+/* Gigaflow hardware offload.  See gigaflow-offload.h for the pipeline. */
+
+static struct netdev_offload_dpdk_data *
+offload_data_get(struct netdev *netdev)
+{
+    return (struct netdev_offload_dpdk_data *)
+        ovsrcu_get(void *, &netdev->hw_info.offload_data);
+}
+
+/* The continuation tag lives in a TAG register.  Only its low 8 bits are
+ * used, so matches and writes are masked to them. */
+static void
+add_gigaflow_tag_item(struct flow_patterns *patterns, uint8_t tag)
+{
+    struct rte_flow_item_tag *spec = xzalloc(sizeof *spec);
+    struct rte_flow_item_tag *mask = xzalloc(sizeof *mask);
+
+    spec->index = GF_HW_TAG_INDEX;
+    spec->data = tag;
+    mask->index = 0xff;
+    mask->data = 0xff;
+    add_flow_pattern(patterns, RTE_FLOW_ITEM_TYPE_TAG, spec, mask, NULL);
+}
+
+static void
+add_gigaflow_set_tag_action(struct flow_actions *actions, uint8_t tag)
+{
+    struct rte_flow_action_set_tag *set_tag = xzalloc(sizeof *set_tag);
+
+    set_tag->index = GF_HW_TAG_INDEX;
+    set_tag->data = tag;
+    set_tag->mask = 0xff;
+    add_flow_action(actions, RTE_FLOW_ACTION_TYPE_SET_TAG, set_tag);
+}
+
+static void
+netdev_offload_dpdk_gf_destroy_defaults__(
+    struct netdev *netdev, struct netdev_offload_dpdk_data *data)
+    OVS_REQUIRES(data->gf_lock)
+{
+    for (size_t i = 0; i < data->n_gf_rules; i++) {
+        struct rte_flow_error error;
+
+        if (data->gf_rules[i]
+            && netdev_dpdk_rte_flow_destroy(netdev, data->gf_rules[i],
+                                            &error)) {
+            VLOG_ERR_RL(&rl, "%s: failed to destroy gigaflow default rule "
+                        "%p: %s", netdev_get_name(netdev), data->gf_rules[i],
+                        error.message);
+        }
+        data->gf_rules[i] = NULL;
+    }
+    data->n_gf_rules = 0;
+    data->gf_n_stages = 0;
+    data->gf_failed = false;
+}
+
+/* Destroys 'netdev''s Gigaflow default rules if they were created by this
+ * offload thread (or by any thread, if 'any_thread'). */
+static void
+netdev_offload_dpdk_gf_destroy_defaults(struct netdev *netdev,
+                                        bool any_thread)
+{
+    struct netdev_offload_dpdk_data *data = offload_data_get(netdev);
+
+    if (!data) {
+        return;
+    }
+    ovs_mutex_lock(&data->gf_lock);
+    if (any_thread
+        || data->gf_creation_tid == netdev_offload_thread_id()) {
+        netdev_offload_dpdk_gf_destroy_defaults__(netdev, data);
+    }
+    ovs_mutex_unlock(&data->gf_lock);
+}
+
+/* Installs 'netdev''s Gigaflow default rules (root, init, stage defaults)
+ * for 'n_stages' stages if they are not installed yet.  Returns 0 if they
+ * are in place for 'n_stages'. */
+static int
+netdev_offload_dpdk_gf_ensure_defaults(struct netdev *netdev,
+                                       uint8_t n_stages)
+{
+    struct netdev_offload_dpdk_data *data = offload_data_get(netdev);
+    struct gf_hw_infra_rule rules[GF_HW_MAX_INFRA_RULES];
+    size_t n;
+    int ret = 0;
+
+    if (!data) {
+        return EOPNOTSUPP;
+    }
+
+    ovs_mutex_lock(&data->gf_lock);
+    if (data->gf_n_stages) {
+        if (data->gf_n_stages != n_stages) {
+            /* 'gigaflow-tables-limit' changed: these entries do not fit the
+             * installed pipeline. */
+            ret = EINVAL;
+        }
+        goto out;
+    }
+    if (data->gf_failed) {
+        ret = EIO;
+        goto out;
+    }
+
+    n = gf_hw_infra_rules(n_stages, rules);
+    if (!n) {
+        ret = EINVAL;
+        goto out;
+    }
+    data->gf_creation_tid = netdev_offload_thread_id();
+    for (size_t i = 0; i < n; i++) {
+        const struct gf_hw_infra_rule *r = &rules[i];
+        const struct rte_flow_attr attr = {
+            .group = r->group,
+            .priority = r->priority,
+            .ingress = 1,
+            .transfer = 1,
+        };
+        struct flow_patterns patterns = {
+            .items = NULL,
+            .cnt = 0,
+            .s_tnl = DS_EMPTY_INITIALIZER,
+        };
+        struct flow_actions actions = {
+            .actions = NULL,
+            .cnt = 0,
+            .s_tnl = DS_EMPTY_INITIALIZER,
+        };
+        struct rte_flow_error error;
+        struct rte_flow *flow;
+
+        add_flow_pattern(&patterns, RTE_FLOW_ITEM_TYPE_ETH, NULL, NULL, NULL);
+        if (r->kind == GF_HW_INFRA_ROOT) {
+            /* Only packets that software would start at tag 0. */
+            struct rte_flow_item_ipv4 *spec = xzalloc(sizeof *spec);
+            struct rte_flow_item_ipv4 *mask = xzalloc(sizeof *mask);
+
+            spec->hdr.type_of_service = 0;
+            mask->hdr.type_of_service = 0xff;
+            add_flow_pattern(&patterns, RTE_FLOW_ITEM_TYPE_IPV4, spec, mask,
+                             NULL);
+        }
+        add_flow_pattern(&patterns, RTE_FLOW_ITEM_TYPE_END, NULL, NULL, NULL);
+
+        if (r->kind == GF_HW_INFRA_INIT) {
+            add_gigaflow_set_tag_action(&actions, GF_HW_TAG_INIT);
+        }
+        add_jump_action(&actions, r->jump_group);
+        add_flow_action(&actions, RTE_FLOW_ACTION_TYPE_END, NULL);
+
+        flow = netdev_offload_dpdk_flow_create(netdev, &attr, &patterns,
+                                               &actions, &error);
+        free_flow_patterns(&patterns);
+        free_flow_actions(&actions);
+        if (!flow) {
+            VLOG_WARN_RL(&rl, "%s: failed to install gigaflow %s rule in "
+                         "group %"PRIu32"; gigaflow entries stay in software "
+                         "until the next flush", netdev_get_name(netdev),
+                         gf_hw_infra_kind_to_string(r->kind), r->group);
+            data->n_gf_rules = i;
+            netdev_offload_dpdk_gf_destroy_defaults__(netdev, data);
+            data->gf_failed = true;
+            ret = EIO;
+            goto out;
+        }
+        data->gf_rules[i] = flow;
+    }
+    data->n_gf_rules = n;
+    data->gf_n_stages = n_stages;
+    VLOG_DBG("%s: installed %"PRIuSIZE" gigaflow default rules for %"PRIu8
+             " stages", netdev_get_name(netdev), n, n_stages);
+
+out:
+    ovs_mutex_unlock(&data->gf_lock);
+    return ret;
+}
+
+/* Installs one Gigaflow entry as a transfer rule in its stage group.  There
+ * is no MARK+RSS fallback: an entry that cannot be offloaded stays in
+ * software only.  A packet that would hit it then goes on to the next stage
+ * in hardware with its tag unchanged.  If a later stage holds an entry with
+ * the same start tag that also matches the packet, hardware hits that one
+ * where software would hit the refused one.
+ * On failure returns NULL and stores an errno in '*errp'. */
+static struct ufid_to_rte_flow_data *
+netdev_offload_dpdk_add_gigaflow(struct netdev *netdev,
+                                 struct match *match,
+                                 struct nlattr *nl_actions,
+                                 size_t actions_len,
+                                 const ovs_u128 *ufid,
+                                 struct offload_info *info,
+                                 int *errp)
+{
+    struct flow_patterns patterns = {
+        .items = NULL,
+        .cnt = 0,
+        .s_tnl = DS_EMPTY_INITIALIZER,
+    };
+    struct flow_actions actions = {
+        .actions = NULL,
+        .cnt = 0,
+        .s_tnl = DS_EMPTY_INITIALIZER,
+    };
+    struct ufid_to_rte_flow_data *flows_data = NULL;
+    struct rte_flow_error error;
+    struct rte_flow *flow;
+    struct gf_hw_entry e;
+    enum gf_hw_reject r;
+
+    *errp = EOPNOTSUPP;
+    r = gf_hw_build_entry(match, nl_actions, actions_len, &info->gf, &e);
+    if (r != GF_HW_OK) {
+        VLOG_DBG_RL(&rl, "%s: gigaflow ufid "UUID_FMT" stays in software: %s",
+                    netdev_get_name(netdev), UUID_ARGS((struct uuid *) ufid),
+                    gf_hw_reject_to_string(r));
+        goto out;
+    }
+
+    if (parse_flow_match(netdev, info->orig_in_port, &patterns, &e.match)) {
+        VLOG_DBG_RL(&rl, "%s: gigaflow ufid "UUID_FMT" stays in software: "
+                    "match not supported", netdev_get_name(netdev),
+                    UUID_ARGS((struct uuid *) ufid));
+        goto out;
+    }
+    /* parse_flow_match() terminated the pattern; put the tag before END. */
+    ovs_assert(patterns.cnt
+               && patterns.items[patterns.cnt - 1].type
+                  == RTE_FLOW_ITEM_TYPE_END);
+    patterns.cnt--;
+    add_gigaflow_tag_item(&patterns, e.start_tag);
+    add_flow_pattern(&patterns, RTE_FLOW_ITEM_TYPE_END, NULL, NULL, NULL);
+
+    switch (e.kind) {
+    case GF_HW_CONTINUE:
+        if (e.actions.size) {
+            /* Header rewrites, through the normal parser (which adds COUNT
+             * first and END last); they apply before the next stage's
+             * lookup, as in software. */
+            if (parse_flow_actions(patterns.physdev, &actions,
+                                   e.actions.data, e.actions.size)) {
+                VLOG_DBG_RL(&rl, "%s: gigaflow ufid "UUID_FMT" stays in "
+                            "software: actions not supported",
+                            netdev_get_name(netdev),
+                            UUID_ARGS((struct uuid *) ufid));
+                goto out;
+            }
+            ovs_assert(actions.cnt
+                       && actions.actions[actions.cnt - 1].type
+                          == RTE_FLOW_ACTION_TYPE_END);
+            actions.cnt--;
+        } else {
+            add_count_action(&actions);
+        }
+        add_gigaflow_set_tag_action(&actions, e.next_tag);
+        add_jump_action(&actions, e.next_group);
+        add_flow_action(&actions, RTE_FLOW_ACTION_TYPE_END, NULL);
+        break;
+    case GF_HW_OUTPUT:
+        /* Header rewrites and the output, via the normal parser (which also
+         * adds COUNT and END). */
+        if (parse_flow_actions(patterns.physdev, &actions,
+                               e.actions.data, e.actions.size)) {
+            VLOG_DBG_RL(&rl, "%s: gigaflow ufid "UUID_FMT" stays in "
+                        "software: actions not supported",
+                        netdev_get_name(netdev),
+                        UUID_ARGS((struct uuid *) ufid));
+            goto out;
+        }
+        break;
+    case GF_HW_DROP:
+        add_count_action(&actions);
+        add_flow_action(&actions, RTE_FLOW_ACTION_TYPE_DROP, NULL);
+        add_flow_action(&actions, RTE_FLOW_ACTION_TYPE_END, NULL);
+        break;
+    }
+
+    /* The port's default rules make the stage groups reachable. */
+    *errp = netdev_offload_dpdk_gf_ensure_defaults(patterns.physdev,
+                                                   info->gf.n_stages);
+    if (*errp) {
+        goto out;
+    }
+
+    {
+        const struct rte_flow_attr attr = {
+            .group = e.group,
+            .priority = e.priority,
+            .ingress = 1,
+            .transfer = 1,
+        };
+
+        flow = netdev_offload_dpdk_flow_create(patterns.physdev, &attr,
+                                               &patterns, &actions, &error);
+    }
+    if (!flow) {
+        *errp = EIO;
+        goto out;
+    }
+    *errp = 0;
+    flows_data = ufid_to_rte_flow_associate(ufid, netdev, patterns.physdev,
+                                            flow, true);
+    VLOG_DBG("%s/%s: installed gigaflow flow %p by ufid "UUID_FMT,
+             netdev_get_name(netdev), netdev_get_name(patterns.physdev), flow,
+             UUID_ARGS((struct uuid *) ufid));
+
+out:
+    free_flow_patterns(&patterns);
+    free_flow_actions(&actions);
+    gf_hw_entry_uninit(&e);
+    return flows_data;
+}
+
 static int
 netdev_offload_dpdk_flow_destroy(struct ufid_to_rte_flow_data *rte_flow_data)
 {
@@ -2466,9 +2816,23 @@ netdev_offload_dpdk_flow_put(struct netdev *netdev, struct match *match,
     int ret;
 
     if (info->gf.is_gigaflow) {
-        /* Gigaflow entries are partial pipeline segments
-         * Translation is not yet implemented */
-        return EOPNOTSUPP;
+        int err;
+
+        /* Gigaflow entries are only ever added, each with its own ufid
+         * (dp_netdev_get_gigaflow_ufid()), so there is nothing to modify. */
+        if (ufid_to_rte_flow_data_find(netdev, ufid, false)) {
+            return EEXIST;
+        }
+        rte_flow_data = netdev_offload_dpdk_add_gigaflow(netdev, match,
+                                                         actions, actions_len,
+                                                         ufid, info, &err);
+        if (!rte_flow_data) {
+            return err;
+        }
+        if (stats) {
+            *stats = rte_flow_data->stats;
+        }
+        return 0;
     }
     /*
      * If an old rte_flow exists, it means it's a flow modification.
@@ -2551,6 +2915,7 @@ static void
 netdev_offload_dpdk_uninit_flow_api(struct netdev *netdev)
 {
     if (netdev_dpdk_flow_api_supported(netdev)) {
+        netdev_offload_dpdk_gf_destroy_defaults(netdev, true);
         offload_data_destroy(netdev);
     }
 }
@@ -2632,6 +2997,7 @@ netdev_offload_dpdk_flow_flush(struct netdev *netdev)
             netdev_offload_dpdk_flow_destroy(data);
         }
     }
+    netdev_offload_dpdk_gf_destroy_defaults(netdev, false);
 
     return 0;
 }
