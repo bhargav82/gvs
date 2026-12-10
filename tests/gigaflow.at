@@ -1,5 +1,18 @@
 AT_BANNER([gigaflow])
 
+AT_SETUP([gigaflow - hardware rule builder unit tests])
+AT_KEYWORDS([gigaflow offload])
+AT_CHECK([ovstest test-gigaflow-offload], [0], [dnl
+priorities: ok
+continue: ok
+continue rewrites: ok
+continue rejects: ok
+output terminal: ok
+drop terminal: ok
+rejects: ok
+])
+AT_CLEANUP
+
 dnl Gigaflow hardware-offload contract, checked through the dummy offload
 dnl provider (no hardware needed).  The pipeline below is mapped into two
 dnl Gigaflow entries per traversal:

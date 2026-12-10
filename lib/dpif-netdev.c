@@ -3079,6 +3079,7 @@ queue_netdev_gigaflow_put(struct dp_netdev_pmd_thread *pmd,
     const struct gf_offload_info gf = {
         .is_gigaflow = true,
         .next_tag = next_tag,
+        .n_stages = MIN(pmd->dp->gf_config->gigaflow_tables_limit, UINT8_MAX),
     };
 
     queue_netdev_flow_put__(pmd, flow, match, actions, actions_len,

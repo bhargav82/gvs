@@ -145,6 +145,8 @@ lib_libopenvswitch_la_SOURCES = \
 	lib/flow.h \
 	lib/gigaflow-config.c \
 	lib/gigaflow-config.h \
+	lib/gigaflow-offload.c \
+	lib/gigaflow-offload.h \
 	lib/gigaflow-perf.c \
 	lib/gigaflow-perf.h \
 	lib/guarded-list.c \

@@ -464,6 +464,7 @@ tests_ovstest_SOURCES = \
 	tests/test-conntrack.c \
 	tests/test-csum.c \
 	tests/test-flows.c \
+	tests/test-gigaflow-offload.c \
 	tests/test-hash.c \
 	tests/test-heap.c \
 	tests/test-hindex.c \
