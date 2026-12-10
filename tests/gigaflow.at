@@ -43,6 +43,7 @@ table=3,priority=10,tcp,tp_src=1234,tp_dst=80,actions=output:2
 ])
 AT_CHECK([ovs-ofctl add-flows br0 flows.txt])
 
+m4_define([GF_ARP], [in_port(1),eth(src=50:54:00:00:00:01,dst=ff:ff:ff:ff:ff:ff),eth_type(0x0806),arp(sip=10.0.0.1,tip=10.0.0.2,op=1,sha=50:54:00:00:00:01,tha=00:00:00:00:00:00)])
 m4_define([GF_PKT], [in_port(1),eth(src=50:54:00:00:00:01,dst=50:54:00:00:00:02),eth_type(0x0800),ipv4(src=$1,dst=10.0.0.2,proto=6,tos=0,ttl=64,frag=no),tcp(src=1234,dst=80)])
 
 AT_CHECK([ovs-appctl netdev-dummy/receive p1 'GF_PKT([10.0.0.1])'])
@@ -55,9 +56,25 @@ dnl with its stage, priority and tags.
 AT_CHECK([grep 'p1: flow put' ovs-vswitchd.log | dnl
           sed 's/.*flow put/flow put/; s/ufid:[[^ ]]* //; s/, mark: [[0-9]]*//'],
          [0], [dnl
-flow put[[create]]: flow match: ip,in_port=1,vlan_tci=0x0000/0x1fff,nw_src=10.0.0.1,nw_dst=10.0.0.2,nw_tos=0,nw_ecn=0, gigaflow: stage 6 priority 2 start_tag 0 next_tag 2
-flow put[[create]]: flow match: tcp,in_port=1,vlan_tci=0x0000/0x1fff,nw_tos=0,nw_ecn=2,tp_src=1234,tp_dst=80, gigaflow: stage 7 priority 2 start_tag 2 next_tag 255 (terminal)
-flow put[[create]]: flow match: ip,in_port=1,vlan_tci=0x0000/0x1fff,nw_src=10.0.0.3,nw_dst=10.0.0.2,nw_tos=0,nw_ecn=0, gigaflow: stage 6 priority 2 start_tag 0 next_tag 2
+flow put[[create]]: flow match: ip,in_port=1,vlan_tci=0x0000/0x1fff,nw_src=10.0.0.1,nw_dst=10.0.0.2,nw_tos=0,nw_ecn=0, gigaflow: stage 6 priority 2 start_tag 0 next_tag 2, hw: group 8 priority 62 tag 0 -> set_tag 2 jump 9
+flow put[[create]]: flow match: tcp,in_port=1,vlan_tci=0x0000/0x1fff,nw_tos=0,nw_ecn=2,tp_src=1234,tp_dst=80, gigaflow: stage 7 priority 2 start_tag 2 next_tag 255 (terminal), hw: group 9 priority 62 tag 2 -> actions:2
+flow put[[create]]: flow match: ip,in_port=1,vlan_tci=0x0000/0x1fff,nw_src=10.0.0.3,nw_dst=10.0.0.2,nw_tos=0,nw_ecn=0, gigaflow: stage 6 priority 2 start_tag 0 next_tag 2, hw: group 8 priority 62 tag 0 -> set_tag 2 jump 9
+])
+
+dnl The port's default rules, once, before its first entry: 8 stages
+dnl (the default gigaflow-tables-limit), so groups 2-9 and fallback 10.
+AT_CHECK([grep 'gigaflow default rule' ovs-vswitchd.log | sed 's/.*|DBG|//'],
+         [0], [dnl
+p1: gigaflow default rule: group 0 priority 0 root ip,nw_tos=0 -> jump 1
+p1: gigaflow default rule: group 1 priority 0 init -> set_tag 0 jump 2
+p1: gigaflow default rule: group 2 priority 65 stage default -> jump 3
+p1: gigaflow default rule: group 3 priority 65 stage default -> jump 4
+p1: gigaflow default rule: group 4 priority 65 stage default -> jump 5
+p1: gigaflow default rule: group 5 priority 65 stage default -> jump 6
+p1: gigaflow default rule: group 6 priority 65 stage default -> jump 7
+p1: gigaflow default rule: group 7 priority 65 stage default -> jump 8
+p1: gigaflow default rule: group 8 priority 65 stage default -> jump 9
+p1: gigaflow default rule: group 9 priority 65 stage default -> jump 10
 ])
 
 dnl Each entry has its own ufid and its own mark.
@@ -73,6 +90,95 @@ AT_CHECK([ovs-appctl revalidator/wait])
 OVS_WAIT_UNTIL([grep -q 'flow_mod:' ovs-vswitchd.log])
 AT_CHECK([ovs-appctl revalidator/wait])
 AT_CHECK([grep 'flow put' ovs-vswitchd.log | grep 'in_port=1' | grep -vc 'gigaflow:'], [1], [0
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+dnl Translation of Gigaflow entries into hardware rules, checked through the
+dnl dummy offload provider, with gigaflow-tables-limit=4 (groups 2-5).
+dnl   10.0.0.1, port 80: table 0 rewrites nw_dst, so the entry for the first
+dnl     segment rewrites before the chain ends.  It is offloaded with the
+dnl     rewrite, before SET_TAG and JUMP, as on the original FPGA.  (Its
+dnl     match shows nw_dst=10.0.0.9, the value after its own rewrite: the
+dnl     mapper commits against the segment's input flow.  So the entry never
+dnl     hits, in software or in hardware.)
+dnl   10.0.0.1, port 81: table 2 rewrites eth_src, but the mapper's set for
+dnl     it has an empty mask (eth_src is not in the segment's wildcards), so
+dnl     software Gigaflow does not rewrite it either; the no-op set is left
+dnl     out of the hardware rule.
+dnl   10.0.0.5, port 22: a traversal that drops.  xlate records no final
+dnl     flow for a drop, so the mapper writes no tag 254 and appends
+dnl     output to port 0; the offload info says DROP, and the entry becomes
+dnl     a hardware drop.
+dnl   ARP: not IPv4, so it never enters the hardware pipeline: refused.
+dnl Packets reach software unmarked (no entry alone decides a packet).
+AT_SETUP([gigaflow - hardware rule translation])
+AT_KEYWORDS([gigaflow offload])
+OVS_VSWITCHD_START(
+  [add-port br0 p1 -- set interface p1 type=dummy ofport_request=1 -- \
+   add-port br0 p2 -- set interface p2 type=dummy ofport_request=2 -- \
+   set Open_vSwitch . other_config:gigaflow-enable=true \
+                     other_config:gigaflow-lookup-enable=true \
+                     other_config:gigaflow-offload=true \
+                     other_config:gigaflow-tables-limit=4])
+AT_CHECK([ovs-appctl vlog/set dpif_netdev:file:dbg netdev_dummy:file:dbg])
+AT_CHECK([ovs-vsctl set Open_vSwitch . other_config:hw-offload=true])
+OVS_WAIT_UNTIL([grep "netdev: Flow API Enabled" ovs-vswitchd.log])
+
+AT_DATA([flows.txt], [dnl
+table=0,priority=10,ip,nw_src=10.0.0.1,actions=mod_nw_dst:10.0.0.9,resubmit(,1)
+table=0,priority=10,ip,nw_src=10.0.0.5,actions=resubmit(,1)
+table=1,priority=10,ip,nw_dst=10.0.0.0/24,actions=resubmit(,2)
+table=2,priority=10,tcp,tp_dst=80,actions=output:2
+table=2,priority=10,tcp,tp_dst=81,actions=mod_dl_src:00:00:00:00:00:99,output:2
+table=2,priority=10,tcp,tp_dst=22,actions=drop
+table=0,priority=5,arp,actions=resubmit(,1)
+table=1,priority=5,arp,actions=output:2
+])
+AT_CHECK([ovs-ofctl add-flows br0 flows.txt])
+
+m4_define([GF_PKT], [in_port(1),eth(src=50:54:00:00:00:01,dst=50:54:00:00:00:02),eth_type(0x0800),ipv4(src=$1,dst=10.0.0.2,proto=6,tos=0,ttl=64,frag=no),tcp(src=1234,dst=$2)])
+
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'GF_PKT([10.0.0.1], [80])'])
+OVS_WAIT_UNTIL([test `grep -c 'p1: flow put' ovs-vswitchd.log` -ge 2])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'GF_PKT([10.0.0.1], [81])'])
+OVS_WAIT_UNTIL([test `grep -c 'p1: flow put' ovs-vswitchd.log` -ge 3])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'GF_PKT([10.0.0.5], [22])'])
+OVS_WAIT_UNTIL([test `grep -c 'p1: flow put' ovs-vswitchd.log` -ge 4])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'GF_ARP'])
+OVS_WAIT_UNTIL([test `grep -c 'p1: flow put' ovs-vswitchd.log` -ge 5])
+
+AT_CHECK([grep 'p1: flow put' ovs-vswitchd.log | dnl
+          sed 's/.*flow put/flow put/; s/ufid:[[^ ]]* //; s/, mark: [[0-9]]*//'],
+         [0], [dnl
+flow put[[create]]: flow match: ip,in_port=1,vlan_tci=0x0000/0x1fff,nw_src=10.0.0.1,nw_dst=10.0.0.9,nw_tos=0,nw_ecn=0, gigaflow: stage 2 priority 2 start_tag 0 next_tag 2, hw: group 4 priority 62 tag 0 -> actions:set(ipv4(dst=10.0.0.9)) set_tag 2 jump 5
+flow put[[create]]: flow match: tcp,in_port=1,vlan_tci=0x0000/0x1fff,nw_tos=0,nw_ecn=2,tp_dst=80, gigaflow: stage 3 priority 1 start_tag 2 next_tag 255 (terminal), hw: group 5 priority 63 tag 2 -> actions:2
+flow put[[create]]: flow match: tcp,in_port=1,vlan_tci=0x0000/0x1fff,nw_tos=0,nw_ecn=2,tp_dst=81, gigaflow: stage 3 priority 1 start_tag 2 next_tag 255 (terminal), hw: group 5 priority 63 tag 2 -> actions:2
+flow put[[create]]: flow match: tcp,in_port=1,vlan_tci=0x0000/0x1fff,nw_src=10.0.0.5,nw_dst=10.0.0.2/24,nw_tos=0,nw_ecn=0,tp_dst=22, gigaflow: stage 0 priority 3 start_tag 0 next_tag 254 (terminal), hw: group 2 priority 61 tag 0 -> drop
+flow put[[refused]]: flow match: arp,in_port=1,vlan_tci=0x0000/0x1fff,nw_tos=0,nw_ecn=0, gigaflow: stage 3 priority 2 start_tag 0 next_tag 255, hw: software only (not IPv4), actions:2
+])
+
+AT_CHECK([grep -c 'p1: gigaflow default rule' ovs-vswitchd.log], [0], [6
+])
+AT_CHECK([grep 'gigaflow default rule: group 5 ' ovs-vswitchd.log | sed 's/.*|DBG|//'],
+         [0], [dnl
+p1: gigaflow default rule: group 5 priority 65 stage default -> jump 6
+])
+
+dnl Again, now that the entries exist: the TCP packets are still handled
+dnl correctly by software (two more reach p2, 10.0.0.5 is dropped).  ARP is
+dnl not sent again: software Gigaflow runs the ARP entry's output on its
+dnl copy of the packet, then counts a miss (no TOS to carry tag 255), and
+dnl the Megaflow outputs the packet again.  That is a software issue, not a
+dnl translation one; this test does not cover it.
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'GF_PKT([10.0.0.1], [80])'])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'GF_PKT([10.0.0.1], [81])'])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'GF_PKT([10.0.0.5], [22])'])
+OVS_WAIT_UNTIL([test `ovs-vsctl get interface p2 statistics:tx_packets` -ge 5])
+AT_CHECK([ovs-vsctl get interface p2 statistics:tx_packets], [0], [5
+])
+AT_CHECK([grep -c 'matches with flow' ovs-vswitchd.log], [1], [0
 ])
 
 OVS_VSWITCHD_STOP

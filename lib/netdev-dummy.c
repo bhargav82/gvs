@@ -24,6 +24,7 @@
 #include "dp-packet.h"
 #include "dpif-netdev.h"
 #include "flow.h"
+#include "gigaflow-offload.h"
 #include "netdev-offload-provider.h"
 #include "netdev-provider.h"
 #include "netdev-vport.h"
@@ -99,6 +100,7 @@ struct offloaded_flow {
     ovs_u128 ufid;
     struct match match;
     uint32_t mark;
+    bool gigaflow;      /* Gigaflow entry: never marks received packets. */
 };
 
 struct netdev_dummy_q_stats {
@@ -141,6 +143,9 @@ struct netdev_dummy {
     struct ovs_list rxes OVS_GUARDED; /* List of child "netdev_rxq_dummy"s. */
 
     struct hmap offloaded_flows OVS_GUARDED;
+    /* Stage count of the Gigaflow default rules "installed" on this port,
+     * 0 if none. */
+    uint8_t gf_n_stages OVS_GUARDED;
 
     /* The following properties are for dummy-pmd and they cannot be changed
      * when a device is running, so we remember the request and update them
@@ -1498,18 +1503,122 @@ find_offloaded_flow(const struct hmap *offloaded_flows, const ovs_u128 *ufid)
     return NULL;
 }
 
+/* Logs the Gigaflow default rules for 'netdev' the first time one of its
+ * Gigaflow entries is offloaded, like the rte_flow provider installs them.
+ * Returns false if the entry was mapped for a different number of stages
+ * than the installed rules. */
+static bool
+netdev_dummy_gf_ensure_defaults(struct netdev_dummy *dev, uint8_t n_stages)
+    OVS_REQUIRES(dev->mutex)
+{
+    struct gf_hw_infra_rule rules[GF_HW_MAX_INFRA_RULES];
+    size_t n;
+
+    if (dev->gf_n_stages) {
+        return dev->gf_n_stages == n_stages;
+    }
+    n = gf_hw_infra_rules(n_stages, rules);
+    if (!n) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        const struct gf_hw_infra_rule *r = &rules[i];
+
+        VLOG_DBG("%s: gigaflow default rule: group %"PRIu32" priority %"
+                 PRIu32" %s%s ->%s jump %"PRIu32,
+                 netdev_get_name(&dev->up), r->group, r->priority,
+                 gf_hw_infra_kind_to_string(r->kind),
+                 r->kind == GF_HW_INFRA_ROOT ? " ip,nw_tos=0" : "",
+                 r->kind == GF_HW_INFRA_INIT ? " set_tag 0" : "",
+                 r->jump_group);
+    }
+    dev->gf_n_stages = n_stages;
+    return true;
+}
+
+/* Builds the hardware rule for a Gigaflow entry and describes it in 'ds'.
+ * Returns true if the entry can be offloaded. */
+static bool
+netdev_dummy_gf_build(struct netdev_dummy *dev, struct ds *ds,
+                      const struct match *match,
+                      const struct nlattr *actions, size_t actions_len,
+                      const struct offload_info *info)
+    OVS_REQUIRES(dev->mutex)
+{
+    struct gf_hw_entry e;
+    enum gf_hw_reject r;
+    bool ok = false;
+
+    r = gf_hw_build_entry(match, actions, actions_len, &info->gf, &e);
+    if (r != GF_HW_OK) {
+        ds_put_format(ds, "software only (%s)", gf_hw_reject_to_string(r));
+    } else if (!netdev_dummy_gf_ensure_defaults(dev, info->gf.n_stages)) {
+        ds_put_cstr(ds, "software only (stage count changed)");
+    } else {
+        ds_put_format(ds, "group %"PRIu32" priority %"PRIu32" tag %"PRIu8,
+                      e.group, e.priority, e.start_tag);
+        switch (e.kind) {
+        case GF_HW_CONTINUE:
+            ds_put_cstr(ds, " ->");
+            if (e.actions.size) {
+                ds_put_cstr(ds, " actions:");
+                format_odp_actions(ds, e.actions.data, e.actions.size, NULL);
+            }
+            ds_put_format(ds, " set_tag %"PRIu8" jump %"PRIu32,
+                          e.next_tag, e.next_group);
+            break;
+        case GF_HW_OUTPUT:
+            ds_put_cstr(ds, " -> actions:");
+            format_odp_actions(ds, e.actions.data, e.actions.size, NULL);
+            break;
+        case GF_HW_DROP:
+            ds_put_cstr(ds, " -> drop");
+            break;
+        }
+        ok = true;
+    }
+    gf_hw_entry_uninit(&e);
+    return ok;
+}
+
 static int
 netdev_dummy_flow_put(struct netdev *netdev, struct match *match,
-                      struct nlattr *actions OVS_UNUSED,
-                      size_t actions_len OVS_UNUSED,
+                      struct nlattr *actions, size_t actions_len,
                       const ovs_u128 *ufid, struct offload_info *info,
                       struct dpif_flow_stats *stats)
 {
     struct netdev_dummy *dev = netdev_dummy_cast(netdev);
+    struct ds hw = DS_EMPTY_INITIALIZER;
     struct offloaded_flow *off_flow;
     bool modify = true;
 
     ovs_mutex_lock(&dev->mutex);
+
+    if (info->gf.is_gigaflow
+        && !netdev_dummy_gf_build(dev, &hw, match, actions, actions_len,
+                                  info)) {
+        /* Refused: the entry stays in software only. */
+        ovs_mutex_unlock(&dev->mutex);
+        if (VLOG_IS_DBG_ENABLED()) {
+            struct ds ds = DS_EMPTY_INITIALIZER;
+
+            ds_put_format(&ds, "%s: flow put[refused]: ",
+                          netdev_get_name(netdev));
+            odp_format_ufid(ufid, &ds);
+            ds_put_cstr(&ds, " flow match: ");
+            match_format(match, NULL, &ds, OFP_DEFAULT_PRIORITY);
+            ds_put_format(&ds, ", gigaflow: stage %"PRIu32" priority %"
+                          PRIu32" start_tag %"PRIu8" next_tag %"PRIu8
+                          ", hw: %s, actions:", match->table_id,
+                          match->gf_priority, match->flow.nw_tos,
+                          info->gf.next_tag, ds_cstr(&hw));
+            format_odp_actions(&ds, actions, actions_len, NULL);
+            VLOG_DBG("%s", ds_cstr(&ds));
+            ds_destroy(&ds);
+        }
+        ds_destroy(&hw);
+        return EOPNOTSUPP;
+    }
 
     off_flow = find_offloaded_flow(&dev->offloaded_flows, ufid);
     if (!off_flow) {
@@ -1522,6 +1631,7 @@ netdev_dummy_flow_put(struct netdev *netdev, struct match *match,
     }
 
     off_flow->mark = info->flow_mark;
+    off_flow->gigaflow = info->gf.is_gigaflow;
     memcpy(&off_flow->match, match, sizeof *match);
 
     /* As we have per-netdev 'offloaded_flows', we don't need to match
@@ -1553,12 +1663,14 @@ netdev_dummy_flow_put(struct netdev *netdev, struct match *match,
                           info->gf.next_tag,
                           gf_offload_is_terminal(&info->gf)
                           ? " (terminal)" : "");
+            ds_put_format(&ds, ", hw: %s", ds_cstr(&hw));
         }
 
         VLOG_DBG("%s", ds_cstr(&ds));
         ds_destroy(&ds);
     }
 
+    ds_destroy(&hw);
     if (stats) {
         memset(stats, 0, sizeof *stats);
     }
@@ -1776,7 +1888,11 @@ netdev_dummy_queue_packet(struct netdev_dummy *dummy, struct dp_packet *packet,
         flow_extract(packet, flow);
     }
     HMAP_FOR_EACH (data, node, &dummy->offloaded_flows) {
-        if (flow_equal_except(flow, &data->match.flow, &data->match.wc)) {
+        /* A Gigaflow entry is one stage of a hardware pipeline that either
+         * handles the packet completely or hands it to software unmarked;
+         * a mark would make software run this one segment alone. */
+        if (!data->gigaflow
+            && flow_equal_except(flow, &data->match.flow, &data->match.wc)) {
 
             dp_packet_set_flow_mark(packet, data->mark);
 
