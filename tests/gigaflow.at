@@ -10,6 +10,8 @@ continue rejects: ok
 output terminal: ok
 drop terminal: ok
 rejects: ok
+layout: ok
+pipeline vs software: ok
 ])
 AT_CLEANUP
 

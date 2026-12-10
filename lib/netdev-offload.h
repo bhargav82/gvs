@@ -67,9 +67,9 @@ struct netdev_flow_dump {
 
 
 struct gf_offload_info {
-        uint8_t next_tag;           /* the tag written by this entry to identify the next pipeline segment (254 for DROP, 255 for output )*/
-        bool is_gigaflow;
-        uint8_t n_stages;           /* Number of Gigaflow stages when the entry was mapped . Hardware pipeline has 1 group per stage; */
+    uint8_t next_tag;           /* the tag written by this entry to identify the next pipeline segment (254 for DROP, 255 for output )*/
+    bool is_gigaflow;
+    uint8_t n_stages;           /* Number of Gigaflow stages when the entry was mapped . Hardware pipeline has 1 group per stage; */
 };
 
 /* Flow offloading. */

@@ -8933,6 +8933,7 @@ handle_packet_upcall(struct dp_netdev_pmd_thread *pmd,
     miniflow_expand(&key->mf, &match.flow);
     memset(&match.wc, 0, sizeof match.wc);
     match.table_id = 0;
+    match.gf_priority = 0;
 
     ofpbuf_clear(actions);
     ofpbuf_clear(put_actions);

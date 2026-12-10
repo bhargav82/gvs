@@ -236,3 +236,56 @@ gf_hw_entry_uninit(struct gf_hw_entry *e)
 {
     ofpbuf_uninit(&e->actions);
 }
+
+/* Fills 'rules' with the default rules of a pipeline of 'n_stages' stages
+ * and returns how many there are (0 if 'n_stages' is out of range).
+ *
+ *   - root: an IPv4 packet with TOS 0 enters the pipeline.  Software starts
+ *     its lookup with tag = the packet's TOS, so only these packets start
+ *     at tag 0; any other packet misses here and goes to software, which
+ *     handles it exactly as before.
+ *   - init: TAG = 0.  The register is not defined on arrival (mlx5), and
+ *     stage 0 matches TAG like every other stage.
+ *   - stage k default: a packet that matches no entry of stage k goes on to
+ *     stage k + 1 with TAG unchanged, as gigaflow_lookup_batch() goes on to
+ *     the next Gigaflow table.  After the last stage it reaches the empty
+ *     fallback group, where the miss goes to software. */
+size_t
+gf_hw_infra_rules(uint32_t n_stages,
+                  struct gf_hw_infra_rule rules[GF_HW_MAX_INFRA_RULES])
+{
+    size_t n = 0;
+
+    if (!n_stages || n_stages > GIGAFLOW_TABLES_LIMIT) {
+        return 0;
+    }
+    rules[n++] = (struct gf_hw_infra_rule) {
+        .kind = GF_HW_INFRA_ROOT,
+        .group = GF_HW_GROUP_ROOT, .priority = 0,
+        .jump_group = GF_HW_GROUP_INIT,
+    };
+    rules[n++] = (struct gf_hw_infra_rule) {
+        .kind = GF_HW_INFRA_INIT,
+        .group = GF_HW_GROUP_INIT, .priority = 0,
+        .jump_group = gf_hw_stage_group(0),
+    };
+    for (uint32_t k = 0; k < n_stages; k++) {
+        rules[n++] = (struct gf_hw_infra_rule) {
+            .kind = GF_HW_INFRA_STAGE_DEFAULT,
+            .group = gf_hw_stage_group(k), .priority = GF_HW_PRIO_DEFAULT,
+            .jump_group = gf_hw_stage_group(k) + 1,
+        };
+    }
+    return n;
+}
+
+const char *
+gf_hw_infra_kind_to_string(enum gf_hw_infra_kind kind)
+{
+    switch (kind) {
+    case GF_HW_INFRA_ROOT:          return "root";
+    case GF_HW_INFRA_INIT:          return "init";
+    case GF_HW_INFRA_STAGE_DEFAULT: return "stage default";
+    }
+    return "unknown";
+}

@@ -534,6 +534,463 @@ test_rejects(void)
 }
 
 static void
+test_layout(void)
+{
+    struct gf_hw_infra_rule rules[GF_HW_MAX_INFRA_RULES];
+    size_t n = gf_hw_infra_rules(N_STAGES, rules);
+
+    CHECK(n == 2 + N_STAGES);
+    CHECK(rules[0].kind == GF_HW_INFRA_ROOT
+          && rules[0].group == GF_HW_GROUP_ROOT
+          && rules[0].jump_group == GF_HW_GROUP_INIT);
+    CHECK(rules[1].kind == GF_HW_INFRA_INIT
+          && rules[1].group == GF_HW_GROUP_INIT
+          && rules[1].jump_group == gf_hw_stage_group(0));
+    for (uint32_t k = 0; k < N_STAGES; k++) {
+        const struct gf_hw_infra_rule *r = &rules[2 + k];
+
+        CHECK(r->kind == GF_HW_INFRA_STAGE_DEFAULT);
+        CHECK(r->group == gf_hw_stage_group(k));
+        CHECK(r->jump_group == gf_hw_stage_group(k) + 1);
+        CHECK(r->priority == GF_HW_PRIO_DEFAULT);
+    }
+    CHECK(rules[n - 1].jump_group == gf_hw_fallback_group(N_STAGES));
+
+    CHECK(gf_hw_infra_rules(0, rules) == 0);
+    CHECK(gf_hw_infra_rules(GIGAFLOW_TABLES_LIMIT, rules)
+          == GF_HW_MAX_INFRA_RULES);
+    CHECK(gf_hw_infra_rules(GIGAFLOW_TABLES_LIMIT + 1, rules) == 0);
+    printf("layout: ok\n");
+}
+
+/* --- Rule set vs software lookup. ------------------------------------------
+ *
+ * A model of software lookup (gigaflow_lookup_batch()) and a model of the
+ * hardware groups run the same entries on the same packets.  The hardware
+ * model takes the rules from gf_hw_infra_rules() and gf_hw_build_entry().
+ *
+ * Each run gives a verdict and the packet as it leaves: the output packet
+ * for an OUTPUT, or the packet handed to the rest of software on a miss. */
+
+struct gf_spec {
+    uint32_t stage, gf_priority;
+    uint8_t start_tag, next_tag;
+    ovs_be32 nw_src;              /* 0: wildcard */
+    ovs_be16 tp_dst;              /* 0: wildcard */
+    uint32_t port;                /* OUTPUT entries */
+    ovs_be16 set_tp_dst;          /* 0: no rewrite; else rewrite tp_dst */
+};
+
+#define SIM_MISS UINT32_MAX       /* packet goes to software */
+#define SIM_DROPPED (UINT32_MAX - 1)
+
+struct sim_res {
+    uint32_t verdict;             /* Output port, SIM_MISS or SIM_DROPPED. */
+    struct flow pkt;
+};
+
+static void
+spec_match(const struct gf_spec *sp, struct match *m)
+{
+    match_init_catchall(m);
+    match_set_dl_type(m, htons(ETH_TYPE_IP));
+    if (sp->nw_src) {
+        match_set_nw_src(m, sp->nw_src);
+    }
+    if (sp->tp_dst) {
+        match_set_nw_proto(m, IPPROTO_TCP);
+        match_set_tp_dst(m, sp->tp_dst);
+    }
+    m->flow.nw_tos = sp->start_tag;
+    m->wc.masks.nw_tos = 0xff;
+    m->table_id = sp->stage;
+    m->gf_priority = sp->gf_priority;
+}
+
+static bool
+sim_flow_matches(const struct match *m, const struct flow *f)
+{
+    const uint8_t *fp = (const uint8_t *) f;
+    const uint8_t *mp = (const uint8_t *) &m->flow;
+    const uint8_t *wp = (const uint8_t *) &m->wc.masks;
+
+    for (size_t i = 0; i < sizeof *f; i++) {
+        if ((fp[i] ^ mp[i]) & wp[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Same verdict and, unless dropped, the same packet.  TOS is left out:
+ * software keeps the tag there, hardware never writes it (checked
+ * separately). */
+static bool
+sim_res_equal(const struct sim_res *a, const struct sim_res *b)
+{
+    struct flow fa = a->pkt, fb = b->pkt;
+
+    if (a->verdict != b->verdict) {
+        return false;
+    }
+    if (a->verdict == SIM_DROPPED) {
+        return true;
+    }
+    fa.nw_tos = fb.nw_tos = 0;
+    return !memcmp(&fa, &fb, sizeof fa);
+}
+
+/* Software: stages in order on a copy of the packet, the tag is the copy's
+ * TOS byte, and each hit's actions run on the copy before the next stage.
+ * On a miss the copy is dropped and the original packet goes on to the
+ * Megaflow cache.
+ *
+ * A chain ending in a drop is modelled by its end result.  The mapper writes
+ * no tag 254 for it, so real software misses Gigaflow, and the Megaflow
+ * entry from the same upcall drops the packet. */
+static struct sim_res
+sw_run(const struct gf_spec *specs, size_t n, const struct flow *pkt)
+{
+    struct sim_res res = { .verdict = SIM_MISS, .pkt = *pkt };
+    struct flow f = *pkt;
+
+    for (uint32_t k = 0; k < N_STAGES; k++) {
+        const struct gf_spec *best = NULL;
+
+        for (size_t i = 0; i < n; i++) {
+            struct match m;
+
+            spec_match(&specs[i], &m);
+            if (specs[i].stage == k && sim_flow_matches(&m, &f)
+                && (!best || specs[i].gf_priority > best->gf_priority)) {
+                best = &specs[i];
+            }
+        }
+        if (best) {
+            if (best->next_tag == GF_TAG_DROP) {
+                res.verdict = SIM_DROPPED;
+                return res;
+            }
+            if (best->set_tp_dst) {
+                f.tp_dst = best->set_tp_dst;
+            }
+            if (best->next_tag == GF_TAG_OUTPUT) {
+                res.verdict = best->port;
+                res.pkt = f;
+                return res;
+            }
+            f.nw_tos = best->next_tag;
+        }
+    }
+    return res;
+}
+
+enum sim_act { SIM_JUMP, SIM_SET_TAG_JUMP, SIM_OUTPUT, SIM_DROP };
+
+struct sim_rule {
+    uint32_t group, priority;
+    bool match_tag;
+    uint8_t tag;
+    bool root;                    /* matches IPv4 with TOS 0 only */
+    struct match match;           /* catch-all for default rules */
+    ovs_be16 set_tp_dst;          /* 0: no rewrite */
+    enum sim_act act;
+    uint8_t set_tag;
+    uint32_t jump_group;
+    uint32_t out_port;
+};
+
+/* Hardware: groups, priorities (lower wins), a TAG register whose value on
+ * arrival is 'arrival_reg'.  Rewrites apply to the packet itself, so a
+ * packet that misses after a rewrite reaches software rewritten.  The
+ * packet's TOS is never written. */
+static struct sim_res
+hw_run(const struct sim_rule *rules, size_t n, const struct flow *pkt,
+       uint32_t arrival_reg)
+{
+    uint32_t group = GF_HW_GROUP_ROOT, reg = arrival_reg;
+    struct sim_res res = { .verdict = SIM_MISS, .pkt = *pkt };
+    struct flow *f = &res.pkt;
+
+    for (int hops = 0; hops < 64; hops++) {
+        const struct sim_rule *best = NULL;
+
+        for (size_t i = 0; i < n; i++) {
+            const struct sim_rule *r = &rules[i];
+
+            if (r->group == group
+                && (!r->match_tag || (reg & 0xff) == r->tag)
+                && (!r->root || (f->dl_type == htons(ETH_TYPE_IP)
+                                 && f->nw_tos == 0))
+                && sim_flow_matches(&r->match, f)
+                && (!best || r->priority < best->priority)) {
+                best = r;
+            }
+        }
+        if (!best) {
+            return res;
+        }
+        if (best->set_tp_dst) {
+            f->tp_dst = best->set_tp_dst;
+        }
+        switch (best->act) {
+        case SIM_SET_TAG_JUMP:
+            reg = (reg & ~0xffu) | best->set_tag;
+            /* fall through */
+        case SIM_JUMP:
+            group = best->jump_group;
+            break;
+        case SIM_OUTPUT:
+            res.verdict = best->out_port;
+            return res;
+        case SIM_DROP:
+            res.verdict = SIM_DROPPED;
+            return res;
+        }
+    }
+    return res;
+}
+
+static void
+put_tcp_dst(struct ofpbuf *a, ovs_be16 dst)
+{
+    struct ovs_key_tcp key, mask;
+    size_t ofs = nl_msg_start_nested(a, OVS_ACTION_ATTR_SET_MASKED);
+    uint8_t *buf = nl_msg_put_unspec_uninit(a, OVS_KEY_ATTR_TCP,
+                                            2 * sizeof key);
+
+    memset(&key, 0, sizeof key);
+    memset(&mask, 0, sizeof mask);
+    key.tcp_dst = dst;
+    mask.tcp_dst = OVS_BE16_MAX;
+    memcpy(buf, &key, sizeof key);
+    memcpy(buf + sizeof key, &mask, sizeof mask);
+    nl_msg_end_nested(a, ofs);
+}
+
+/* Returns the tp_dst that the built entry's actions write, or 0. */
+static ovs_be16
+built_tcp_dst(const struct ofpbuf *actions)
+{
+    const struct nlattr *nla;
+    size_t left;
+
+    NL_ATTR_FOR_EACH (nla, left, actions->data, actions->size) {
+        if (nl_attr_type(nla) == OVS_ACTION_ATTR_SET_MASKED
+            && nl_attr_type(nl_attr_get(nla)) == OVS_KEY_ATTR_TCP) {
+            struct ovs_key_tcp key;
+
+            memcpy(&key, nl_attr_get(nl_attr_get(nla)), sizeof key);
+            return key.tcp_dst;
+        }
+    }
+    return 0;
+}
+
+/* Builds the hardware rule set for 'specs'.  If 'no_init', the root rule
+ * jumps straight to stage 0, so stage 0 reads TAG as it arrived. */
+static size_t
+hw_build(struct sim_rule *rules, const struct gf_spec *specs, size_t n_specs,
+         bool no_init)
+{
+    struct gf_hw_infra_rule infra[GF_HW_MAX_INFRA_RULES];
+    size_t n_infra = gf_hw_infra_rules(N_STAGES, infra);
+    size_t n = 0;
+
+    for (size_t i = 0; i < n_infra; i++) {
+        struct sim_rule *r = &rules[n++];
+
+        memset(r, 0, sizeof *r);
+        r->group = infra[i].group;
+        r->priority = infra[i].priority;
+        match_init_catchall(&r->match);
+        r->jump_group = infra[i].jump_group;
+        switch (infra[i].kind) {
+        case GF_HW_INFRA_ROOT:
+            r->root = true;
+            r->act = SIM_JUMP;
+            if (no_init) {
+                r->jump_group = gf_hw_stage_group(0);
+            }
+            break;
+        case GF_HW_INFRA_INIT:
+            r->act = SIM_SET_TAG_JUMP;
+            r->set_tag = GF_HW_TAG_INIT;
+            break;
+        case GF_HW_INFRA_STAGE_DEFAULT:
+            r->act = SIM_JUMP;
+            break;
+        }
+    }
+    for (size_t i = 0; i < n_specs; i++) {
+        const struct gf_spec *sp = &specs[i];
+        struct sim_rule *r = &rules[n++];
+        struct gf_hw_entry e;
+        struct ofpbuf a;
+        struct match m;
+
+        /* The actions the mapper composes for this entry.  For a drop it
+         * writes no tag and outputs to port 0 (see gf_hw_build_entry()). */
+        spec_match(sp, &m);
+        ofpbuf_init(&a, 0);
+        if (sp->next_tag == GF_TAG_DROP) {
+            put_output(&a, 0);
+        } else {
+            if (sp->set_tp_dst) {
+                put_tcp_dst(&a, sp->set_tp_dst);
+            }
+            put_tag(&a, sp->next_tag);
+            if (sp->next_tag == GF_TAG_OUTPUT) {
+                put_output(&a, sp->port);
+            }
+        }
+        CHECK_REJECT(build(&m, &a, sp->next_tag, &e), GF_HW_OK);
+        ofpbuf_uninit(&a);
+
+        memset(r, 0, sizeof *r);
+        r->group = e.group;
+        r->priority = e.priority;
+        r->match_tag = true;
+        r->tag = e.start_tag;
+        r->match = e.match;
+        /* The rewrite as the builder kept it. */
+        r->set_tp_dst = built_tcp_dst(&e.actions);
+        CHECK(e.has_rewrites == (r->set_tp_dst != 0));
+        switch (e.kind) {
+        case GF_HW_CONTINUE:
+            r->act = SIM_SET_TAG_JUMP;
+            r->set_tag = e.next_tag;
+            r->jump_group = e.next_group;
+            break;
+        case GF_HW_OUTPUT:
+            r->act = SIM_OUTPUT;
+            r->out_port = sp->port;
+            break;
+        case GF_HW_DROP:
+            r->act = SIM_DROP;
+            break;
+        }
+        gf_hw_entry_uninit(&e);
+    }
+    return n;
+}
+
+static struct flow
+sim_pkt(uint8_t src_last, uint16_t dport, uint8_t tos)
+{
+    struct flow f;
+
+    memset(&f, 0, sizeof f);
+    f.dl_type = htons(ETH_TYPE_IP);
+    f.nw_proto = IPPROTO_TCP;
+    f.nw_src = htonl(0x0a000000 | src_last);
+    f.tp_dst = htons(dport);
+    f.nw_tos = tos;
+    return f;
+}
+
+static void
+test_pipeline_vs_software(void)
+{
+    /* Entries with start tag 0 live in several stages, as the mapper
+     * produces them when earlier tables are full; C overlaps A's
+     * continuation B; G overlaps C with a lower priority.  H rewrites
+     * mid-chain and I, in a later stage, matches the rewritten value; D
+     * rewrites in a terminal entry.  K rewrites mid-chain and nothing
+     * continues it. */
+    const struct gf_spec specs[] = {
+        /* A */ { 0, 1, 0, 2, htonl(0x0a000001), 0, 0, 0 },
+        /* B */ { 1, 1, 2, GF_TAG_OUTPUT, 0, htons(80), 2, 0 },
+        /* C */ { 1, 5, 0, GF_TAG_OUTPUT, 0, htons(80), 9, 0 },
+        /* D */ { 3, 1, 0, GF_TAG_OUTPUT, htonl(0x0a000003), 0, 7,
+                  htons(2222) },
+        /* E */ { 2, 1, 2, GF_TAG_DROP, 0, htons(81), 0, 0 },
+        /* F */ { 3, 1, 6, GF_TAG_OUTPUT, 0, 0, 5, 0 },
+        /* G */ { 1, 2, 0, GF_TAG_OUTPUT, 0, htons(80), 4, 0 },
+        /* H */ { 0, 1, 0, 4, htonl(0x0a000007), 0, 0, htons(8080) },
+        /* I */ { 2, 1, 4, GF_TAG_OUTPUT, 0, htons(8080), 6, 0 },
+        /* K */ { 0, 1, 0, 5, htonl(0x0a000008), 0, 0, htons(443) },
+    };
+    const size_t n_specs = ARRAY_SIZE(specs);
+    const struct flow pkts[] = {
+        sim_pkt(1, 80, 0),   /* A then B: 2 (C, G also match the fields) */
+        sim_pkt(1, 81, 0),   /* A then E: drop */
+        sim_pkt(3, 80, 0),   /* C (stage 1) before D (stage 3), over G: 9 */
+        sim_pkt(3, 22, 0),   /* D: 7, with tp_dst 2222 */
+        sim_pkt(5, 80, 0),   /* C: 9 */
+        sim_pkt(5, 22, 0),   /* miss */
+        sim_pkt(1, 22, 0),   /* A, then nothing for tag 2: miss */
+        sim_pkt(7, 22, 0),   /* H rewrites to 8080, I matches it: 6 */
+    };
+    const uint32_t expect[] = { 2, SIM_DROPPED, 9, 7, 9, SIM_MISS, SIM_MISS,
+                                6 };
+    const uint32_t arrivals[] = { 2, 4, 6, 0xff, 0xdeadbe02, UINT32_MAX };
+    struct sim_rule rules[GF_HW_MAX_INFRA_RULES + ARRAY_SIZE(specs)];
+    struct sim_res sw, hw;
+    struct flow f;
+    size_t n;
+
+    /* The software model gives the intended answers. */
+    for (size_t p = 0; p < ARRAY_SIZE(pkts); p++) {
+        CHECK(sw_run(specs, n_specs, &pkts[p]).verdict == expect[p]);
+    }
+    CHECK(sw_run(specs, n_specs, &pkts[3]).pkt.tp_dst == htons(2222));
+    CHECK(sw_run(specs, n_specs, &pkts[7]).pkt.tp_dst == htons(8080));
+
+    /* The rule set agrees with software, verdict and packet, for every
+     * packet that starts at tag 0 in software, whatever the TAG register
+     * holds on arrival. */
+    n = hw_build(rules, specs, n_specs, false);
+    for (size_t p = 0; p < ARRAY_SIZE(pkts); p++) {
+        sw = sw_run(specs, n_specs, &pkts[p]);
+        for (uint32_t r = 0; r < 256; r++) {
+            hw = hw_run(rules, n, &pkts[p], r);
+            CHECK(sim_res_equal(&hw, &sw));
+            CHECK(hw.pkt.nw_tos == pkts[p].nw_tos);
+        }
+        for (size_t r = 0; r < ARRAY_SIZE(arrivals); r++) {
+            hw = hw_run(rules, n, &pkts[p], arrivals[r]);
+            CHECK(sim_res_equal(&hw, &sw));
+        }
+    }
+
+    /* Partial miss, the known difference: K rewrites, then no stage holds
+     * tag 5.  Software hands the original packet on; hardware hands
+     * software the rewritten one.  The paper's rulesets never rewrite a
+     * field that a lookup restarted from table 0 would match differently,
+     * so there both reach the same decision. */
+    f = sim_pkt(8, 22, 0);
+    sw = sw_run(specs, n_specs, &f);
+    CHECK(sw.verdict == SIM_MISS && sw.pkt.tp_dst == htons(22));
+    for (uint32_t r = 0; r < 256; r++) {
+        hw = hw_run(rules, n, &f, r);
+        CHECK(hw.verdict == SIM_MISS && hw.pkt.tp_dst == htons(443));
+        CHECK(hw.pkt.nw_tos == 0);
+    }
+
+    /* A packet whose real TOS is not 0 starts at another tag in software
+     * (here F's tag 6).  Hardware leaves it to software, unmodified. */
+    f = sim_pkt(9, 22, 6);
+    CHECK(sw_run(specs, n_specs, &f).verdict == 5);
+    hw = hw_run(rules, n, &f, 0);
+    CHECK(hw.verdict == SIM_MISS && !memcmp(&hw.pkt, &f, sizeof f));
+    CHECK(hw_run(rules, n, &f, 6).verdict == SIM_MISS);
+    /* So does a packet that is not IPv4. */
+    f = sim_pkt(3, 22, 0);
+    f.dl_type = htons(ETH_TYPE_ARP);
+    CHECK(hw_run(rules, n, &f, 0).verdict == SIM_MISS);
+
+    /* Negative control: without the init rule, stage 0 reads TAG as it
+     * arrived, and a register that happens to hold 2 sends the packet into
+     * A's continuation B instead of C. */
+    n = hw_build(rules, specs, n_specs, true);
+    CHECK(hw_run(rules, n, &pkts[4], 2).verdict == 2);
+    CHECK(sw_run(specs, n_specs, &pkts[4]).verdict == 9);
+
+    printf("pipeline vs software: ok\n");
+}
+
+static void
 test_gigaflow_offload_main(int argc OVS_UNUSED, char *argv[] OVS_UNUSED)
 {
     test_priorities();
@@ -543,6 +1000,8 @@ test_gigaflow_offload_main(int argc OVS_UNUSED, char *argv[] OVS_UNUSED)
     test_output_terminal();
     test_drop_terminal();
     test_rejects();
+    test_layout();
+    test_pipeline_vs_software();
 }
 
 OVSTEST_REGISTER("test-gigaflow-offload", test_gigaflow_offload_main);

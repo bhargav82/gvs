@@ -78,7 +78,7 @@ struct nlattr;
     (GF_HW_PRIO_ENTRY_BASE + GIGAFLOW_PRIORITIES_LIMIT)
 
 #define GF_HW_TAG_INDEX        0    /* TAG register index; mlx5 maps it to the
-                                     /* first free REG_C_x from REG_C_2. */
+                                     * first free REG_C_x from REG_C_2. */
 #define GF_HW_TAG_INIT         0    /* Tag of a packet that has not hit. */
 
 static inline uint32_t
@@ -151,5 +151,26 @@ enum gf_hw_reject gf_hw_build_entry(const struct match *,
                                     const struct gf_offload_info *,
                                     struct gf_hw_entry *);
 void gf_hw_entry_uninit(struct gf_hw_entry *);
+
+/* Per-port default rules.  They match any packet from the port, except the
+ * root rule, which matches IPv4 with TOS 0 only. */
+enum gf_hw_infra_kind {
+    GF_HW_INFRA_ROOT,           /* IPv4, TOS 0 -> JUMP(init). */
+    GF_HW_INFRA_INIT,           /* SET_TAG(GF_HW_TAG_INIT), JUMP(stage 0). */
+    GF_HW_INFRA_STAGE_DEFAULT,  /* JUMP(next stage), TAG unchanged. */
+};
+
+struct gf_hw_infra_rule {
+    enum gf_hw_infra_kind kind;
+    uint32_t group;
+    uint32_t priority;
+    uint32_t jump_group;
+};
+
+#define GF_HW_MAX_INFRA_RULES (2 + GIGAFLOW_TABLES_LIMIT)
+
+size_t gf_hw_infra_rules(uint32_t n_stages,
+                         struct gf_hw_infra_rule rules[GF_HW_MAX_INFRA_RULES]);
+const char *gf_hw_infra_kind_to_string(enum gf_hw_infra_kind);
 
 #endif /* gigaflow-offload.h */
