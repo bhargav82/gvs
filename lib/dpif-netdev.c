@@ -2903,6 +2903,9 @@ dp_netdev_flow_offload_main(void *arg)
     while (true) {
         backoff = DP_NETDEV_OFFLOAD_BACKOFF_MIN;
         while (mpsc_queue_tail(queue) == NULL) {
+            /* Publish this thread's coverage counters (offload providers
+             * count there), at most once per COVERAGE_CLEAR_INTERVAL. */
+            coverage_try_clear();
             xnanosleep(backoff * 1E6);
             if (backoff < DP_NETDEV_OFFLOAD_BACKOFF_MAX) {
                 backoff <<= 1;

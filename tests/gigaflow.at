@@ -181,5 +181,28 @@ AT_CHECK([ovs-vsctl get interface p2 statistics:tx_packets], [0], [5
 AT_CHECK([grep -c 'matches with flow' ovs-vswitchd.log], [1], [0
 ])
 
+dnl What happened to each entry.  The offload thread publishes its counters
+dnl about once a second.
+OVS_WAIT_UNTIL([test `ovs-appctl coverage/read-counter gigaflow_hw_refused` -ge 1])
+AT_CHECK([for c in offloaded punted punt_tag punt_output punt_action dnl
+                   punt_hw_action punt_hw_install refused ref_not_ipv4 dnl
+                   ref_match ref_port_off ref_other port_disabled; do
+            echo "$c `ovs-appctl coverage/read-counter gigaflow_hw_$c`"
+          done], [0], [dnl
+offloaded 4
+punted 0
+punt_tag 0
+punt_output 0
+punt_action 0
+punt_hw_action 0
+punt_hw_install 0
+refused 1
+ref_not_ipv4 1
+ref_match 0
+ref_port_off 0
+ref_other 0
+port_disabled 0
+])
+
 OVS_VSWITCHD_STOP
 AT_CLEANUP

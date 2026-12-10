@@ -2582,6 +2582,7 @@ netdev_offload_dpdk_gf_ensure_defaults(struct netdev *netdev,
             data->n_gf_rules = i;
             netdev_offload_dpdk_gf_destroy_defaults__(netdev, data);
             data->gf_failed = true;
+            gf_hw_count_port_disabled();
             ret = EIO;
             goto out;
         }
@@ -2617,6 +2618,7 @@ netdev_offload_dpdk_gf_disable(struct netdev *netdev, const char *why)
         netdev_offload_dpdk_gf_destroy_defaults__(netdev, data);
         data->gf_failed = true;
         data->gf_creation_tid = netdev_offload_thread_id();
+        gf_hw_count_port_disabled();
     }
     ovs_mutex_unlock(&data->gf_lock);
 }
@@ -2713,6 +2715,7 @@ netdev_offload_dpdk_add_gigaflow(struct netdev *netdev,
         VLOG_DBG_RL(&rl, "%s: gigaflow ufid "UUID_FMT" stays in software: %s",
                     netdev_get_name(netdev), UUID_ARGS((struct uuid *) ufid),
                     gf_hw_reject_to_string(r));
+        gf_hw_count_refused(r);
         goto out;
     }
 
@@ -2721,6 +2724,7 @@ netdev_offload_dpdk_add_gigaflow(struct netdev *netdev,
         netdev_offload_dpdk_gf_disable(patterns.physdev
                                        ? patterns.physdev : netdev,
                                        "gigaflow entry match not supported");
+        gf_hw_count_refused(GF_HW_REJECT_HW_MATCH);
         goto out;
     }
     /* parse_flow_match() terminated the pattern; put the tag before END. */
@@ -2741,6 +2745,8 @@ netdev_offload_dpdk_add_gigaflow(struct netdev *netdev,
     *errp = netdev_offload_dpdk_gf_ensure_defaults(patterns.physdev,
                                                    info->gf.n_stages);
     if (*errp) {
+        gf_hw_count_refused(*errp == EINVAL ? GF_HW_REJECT_STAGE_COUNT
+                                            : GF_HW_REJECT_PORT_OFF);
         goto out;
     }
 
@@ -2765,10 +2771,12 @@ netdev_offload_dpdk_add_gigaflow(struct netdev *netdev,
         netdev_offload_dpdk_gf_disable(patterns.physdev,
                                        "failed to install a gigaflow punt "
                                        "rule");
+        gf_hw_count_refused(GF_HW_REJECT_HW_INSTALL);
         *errp = EIO;
         goto out;
     }
     *errp = 0;
+    gf_hw_count_installed(&e);
     flows_data = ufid_to_rte_flow_associate(ufid, netdev, patterns.physdev,
                                             flow, true);
     if (e.kind == GF_HW_PUNT) {

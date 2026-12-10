@@ -129,10 +129,15 @@ enum gf_hw_reject {
     GF_HW_REJECT_OUTPUT_COUNT,        /* OUTPUT entry needs exactly one. */
     GF_HW_REJECT_UNSUPPORTED_ACTION,
     GF_HW_REJECT_MALFORMED_ACTION,
-    /* Set by providers (gf_hw_entry_make_punt()). */
-    GF_HW_REJECT_HW_MATCH,            /* Provider cannot express the match. */
+    /* Punts set by providers (gf_hw_entry_make_punt()). */
     GF_HW_REJECT_HW_ACTIONS,          /* Provider cannot express actions. */
     GF_HW_REJECT_HW_INSTALL,          /* Hardware rejected the rule. */
+    /* No rule, set by providers. */
+    GF_HW_REJECT_HW_MATCH,            /* Provider cannot express the match. */
+    GF_HW_REJECT_STAGE_COUNT,         /* Mapped for another stage count than
+                                       * the port's pipeline. */
+    GF_HW_REJECT_PORT_OFF,            /* Gigaflow offload is off on the port
+                                       * until the next flush. */
 };
 
 const char *gf_hw_reject_to_string(enum gf_hw_reject);
@@ -190,6 +195,34 @@ struct gf_hw_infra_rule {
 };
 
 #define GF_HW_MAX_INFRA_RULES (2 + GIGAFLOW_TABLES_LIMIT)
+
+/* Counters ("ovs-appctl coverage/show"), one event per Gigaflow entry
+ * handed to an offload provider, plus port events:
+ *
+ *   gigaflow_hw_offloaded       the entry's own rule is in hardware
+ *   gigaflow_hw_punted          a punt holds its position (reasons below)
+ *     gigaflow_hw_punt_tag        tag write differs from the next tag
+ *     gigaflow_hw_punt_output     output before the last segment, or not
+ *                                 exactly one output in the last
+ *     gigaflow_hw_punt_action     unsupported or malformed action
+ *     gigaflow_hw_punt_hw_action  rewrites/output the provider cannot
+ *                                 express
+ *     gigaflow_hw_punt_hw_install hardware rejected the entry's rule
+ *   gigaflow_hw_refused         no rule at all: software only
+ *     gigaflow_hw_ref_not_ipv4    not IPv4 (kept out by the root rule)
+ *     gigaflow_hw_ref_match       match the provider cannot express
+ *     gigaflow_hw_ref_port_off    Gigaflow offload is off on the port
+ *     gigaflow_hw_ref_other       stage, priority or start tag out of
+ *                                 range, or stage count changed
+ *   gigaflow_hw_port_disabled   Gigaflow offload turned off on a port
+ *                               (default rules failed, or a position no
+ *                               rule could hold)
+ *
+ * gigaflow_hw_punted / (offloaded + punted) is the share of the
+ * hardware-resident entries that send their packets to software. */
+void gf_hw_count_installed(const struct gf_hw_entry *);
+void gf_hw_count_refused(enum gf_hw_reject);
+void gf_hw_count_port_disabled(void);
 
 size_t gf_hw_infra_rules(uint32_t n_stages,
                          struct gf_hw_infra_rule rules[GF_HW_MAX_INFRA_RULES]);

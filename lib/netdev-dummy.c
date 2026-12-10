@@ -1550,10 +1550,13 @@ netdev_dummy_gf_build(struct netdev_dummy *dev, struct ds *ds,
     bool ok = false;
 
     r = gf_hw_build_entry(match, actions, actions_len, &info->gf, &e);
+    if (r == GF_HW_OK
+        && !netdev_dummy_gf_ensure_defaults(dev, info->gf.n_stages)) {
+        r = GF_HW_REJECT_STAGE_COUNT;
+    }
     if (r != GF_HW_OK) {
         ds_put_format(ds, "software only (%s)", gf_hw_reject_to_string(r));
-    } else if (!netdev_dummy_gf_ensure_defaults(dev, info->gf.n_stages)) {
-        ds_put_cstr(ds, "software only (stage count changed)");
+        gf_hw_count_refused(r);
     } else {
         ds_put_format(ds, "group %"PRIu32" priority %"PRIu32" tag %"PRIu8,
                       e.group, e.priority, e.start_tag);
@@ -1579,6 +1582,7 @@ netdev_dummy_gf_build(struct netdev_dummy *dev, struct ds *ds,
                           gf_hw_reject_to_string(e.punt_reason));
             break;
         }
+        gf_hw_count_installed(&e);
         ok = true;
     }
     gf_hw_entry_uninit(&e);

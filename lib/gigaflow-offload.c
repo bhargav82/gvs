@@ -8,6 +8,7 @@
 
 #include <string.h>
 
+#include "coverage.h"
 #include "netlink.h"
 #include "odp-netlink.h"
 #include "openvswitch/util.h"
@@ -18,6 +19,20 @@
  * must agree on the terminal tags. */
 BUILD_ASSERT_DECL(GF_TAG_OUTPUT == OUTPUT_TABLE_ID);
 BUILD_ASSERT_DECL(GF_TAG_DROP == DROP_TABLE_ID);
+
+COVERAGE_DEFINE(gigaflow_hw_offloaded);
+COVERAGE_DEFINE(gigaflow_hw_punted);
+COVERAGE_DEFINE(gigaflow_hw_punt_tag);
+COVERAGE_DEFINE(gigaflow_hw_punt_output);
+COVERAGE_DEFINE(gigaflow_hw_punt_action);
+COVERAGE_DEFINE(gigaflow_hw_punt_hw_action);
+COVERAGE_DEFINE(gigaflow_hw_punt_hw_install);
+COVERAGE_DEFINE(gigaflow_hw_refused);
+COVERAGE_DEFINE(gigaflow_hw_ref_not_ipv4);
+COVERAGE_DEFINE(gigaflow_hw_ref_match);
+COVERAGE_DEFINE(gigaflow_hw_ref_port_off);
+COVERAGE_DEFINE(gigaflow_hw_ref_other);
+COVERAGE_DEFINE(gigaflow_hw_port_disabled);
 
 const char *
 gf_hw_reject_to_string(enum gf_hw_reject r)
@@ -45,12 +60,16 @@ gf_hw_reject_to_string(enum gf_hw_reject r)
         return "unsupported action";
     case GF_HW_REJECT_MALFORMED_ACTION:
         return "malformed action";
-    case GF_HW_REJECT_HW_MATCH:
-        return "match not supported by hardware";
     case GF_HW_REJECT_HW_ACTIONS:
         return "actions not supported by hardware";
     case GF_HW_REJECT_HW_INSTALL:
         return "hardware rejected the rule";
+    case GF_HW_REJECT_HW_MATCH:
+        return "match not supported by hardware";
+    case GF_HW_REJECT_STAGE_COUNT:
+        return "stage count changed";
+    case GF_HW_REJECT_PORT_OFF:
+        return "gigaflow offload is off on the port";
     }
     return "unknown";
 }
@@ -255,6 +274,88 @@ gf_hw_entry_make_punt(struct gf_hw_entry *e, enum gf_hw_reject reason)
     e->next_group = 0;
     e->has_rewrites = false;
     ofpbuf_clear(&e->actions);
+}
+
+/* Counts an entry whose rule (its own, or a punt) is in hardware.  See
+ * gigaflow-offload.h. */
+void
+gf_hw_count_installed(const struct gf_hw_entry *e)
+{
+    if (e->kind != GF_HW_PUNT) {
+        COVERAGE_INC(gigaflow_hw_offloaded);
+        return;
+    }
+    COVERAGE_INC(gigaflow_hw_punted);
+    switch (e->punt_reason) {
+    case GF_HW_REJECT_TAG_MISMATCH:
+        COVERAGE_INC(gigaflow_hw_punt_tag);
+        break;
+    case GF_HW_REJECT_NONTERMINAL_OUTPUT:
+    case GF_HW_REJECT_OUTPUT_COUNT:
+        COVERAGE_INC(gigaflow_hw_punt_output);
+        break;
+    case GF_HW_REJECT_UNSUPPORTED_ACTION:
+    case GF_HW_REJECT_MALFORMED_ACTION:
+        COVERAGE_INC(gigaflow_hw_punt_action);
+        break;
+    case GF_HW_REJECT_HW_ACTIONS:
+        COVERAGE_INC(gigaflow_hw_punt_hw_action);
+        break;
+    case GF_HW_REJECT_HW_INSTALL:
+        COVERAGE_INC(gigaflow_hw_punt_hw_install);
+        break;
+    case GF_HW_OK:
+    case GF_HW_REJECT_NOT_GIGAFLOW:
+    case GF_HW_REJECT_BAD_STAGE:
+    case GF_HW_REJECT_BAD_PRIORITY:
+    case GF_HW_REJECT_BAD_START_TAG:
+    case GF_HW_REJECT_NOT_IPV4:
+    case GF_HW_REJECT_HW_MATCH:
+    case GF_HW_REJECT_STAGE_COUNT:
+    case GF_HW_REJECT_PORT_OFF:
+        /* Never a punt reason. */
+        break;
+    }
+}
+
+/* Counts an entry that gets no rule, for 'reason'.  See
+ * gigaflow-offload.h. */
+void
+gf_hw_count_refused(enum gf_hw_reject reason)
+{
+    COVERAGE_INC(gigaflow_hw_refused);
+    switch (reason) {
+    case GF_HW_REJECT_NOT_IPV4:
+        COVERAGE_INC(gigaflow_hw_ref_not_ipv4);
+        break;
+    case GF_HW_REJECT_HW_MATCH:
+        COVERAGE_INC(gigaflow_hw_ref_match);
+        break;
+    case GF_HW_REJECT_PORT_OFF:
+        COVERAGE_INC(gigaflow_hw_ref_port_off);
+        break;
+    case GF_HW_OK:
+    case GF_HW_REJECT_NOT_GIGAFLOW:
+    case GF_HW_REJECT_BAD_STAGE:
+    case GF_HW_REJECT_BAD_PRIORITY:
+    case GF_HW_REJECT_BAD_START_TAG:
+    case GF_HW_REJECT_STAGE_COUNT:
+    case GF_HW_REJECT_TAG_MISMATCH:
+    case GF_HW_REJECT_NONTERMINAL_OUTPUT:
+    case GF_HW_REJECT_OUTPUT_COUNT:
+    case GF_HW_REJECT_UNSUPPORTED_ACTION:
+    case GF_HW_REJECT_MALFORMED_ACTION:
+    case GF_HW_REJECT_HW_ACTIONS:
+    case GF_HW_REJECT_HW_INSTALL:
+        COVERAGE_INC(gigaflow_hw_ref_other);
+        break;
+    }
+}
+
+void
+gf_hw_count_port_disabled(void)
+{
+    COVERAGE_INC(gigaflow_hw_port_disabled);
 }
 
 void
