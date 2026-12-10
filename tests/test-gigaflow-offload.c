@@ -39,6 +39,27 @@
 
 #define N_STAGES 4
 
+/* The builder accepted the entry as a punt for 'want': it keeps its
+ * position, has no actions, and jumps to the fallback group. */
+static void
+check_punt(int line, enum gf_hw_reject got, const struct gf_hw_entry *e,
+           enum gf_hw_reject want)
+{
+    if (got != GF_HW_OK || e->kind != GF_HW_PUNT || e->punt_reason != want
+        || e->actions.size || e->has_rewrites
+        || e->punt_group != gf_hw_fallback_group(N_STAGES)
+        || e->group < gf_hw_stage_group(0)
+        || e->group >= gf_hw_fallback_group(N_STAGES)
+        || e->match.wc.masks.nw_tos) {
+        fprintf(stderr, "%s:%d: want a punt for '%s', got '%s' kind %d "
+                "reason '%s'\n", __FILE__, line,
+                gf_hw_reject_to_string(want), gf_hw_reject_to_string(got),
+                (int) e->kind, gf_hw_reject_to_string(e->punt_reason));
+        exit(1);
+    }
+}
+#define CHECK_PUNT(GOT, E, WANT) check_punt(__LINE__, (GOT), (E), (WANT))
+
 /* --- Helpers that build what the mapper produces. ---------------------- */
 
 /* An entry match as dp_netdev_flow_add_gigaflow() hands it to the offload
@@ -221,7 +242,7 @@ test_continue(void)
      * keeps the start tag: not what the offload info says.  Refuse. */
     make_match(&m, htons(ETH_TYPE_IP), 4, 2, 0);
     ofpbuf_init(&a, 0);
-    CHECK_REJECT(build(&m, &a, 0, &e), GF_HW_REJECT_TAG_MISMATCH);
+    CHECK_PUNT(build(&m, &a, 0, &e), &e, GF_HW_REJECT_TAG_MISMATCH);
     gf_hw_entry_uninit(&e);
     /* Start tag 0, next tag 0, no write: consistent. */
     make_match(&m, htons(ETH_TYPE_IP), 0, 2, 0);
@@ -273,7 +294,7 @@ test_continue_rewrites(void)
 }
 
 static void
-test_continue_rejects(void)
+test_continue_punts(void)
 {
     struct gf_hw_entry e;
     struct ofpbuf a;
@@ -285,17 +306,17 @@ test_continue_rejects(void)
     ofpbuf_init(&a, 0);
     put_tag(&a, 2);
     put_output(&a, 3);
-    CHECK_REJECT(build(&m, &a, 2, &e), GF_HW_REJECT_NONTERMINAL_OUTPUT);
+    CHECK_PUNT(build(&m, &a, 2, &e), &e, GF_HW_REJECT_NONTERMINAL_OUTPUT);
     gf_hw_entry_uninit(&e);
     ofpbuf_uninit(&a);
 
     /* Tag written is not the next tag. */
     ofpbuf_init(&a, 0);
     put_tag(&a, 3);
-    CHECK_REJECT(build(&m, &a, 2, &e), GF_HW_REJECT_TAG_MISMATCH);
+    CHECK_PUNT(build(&m, &a, 2, &e), &e, GF_HW_REJECT_TAG_MISMATCH);
     gf_hw_entry_uninit(&e);
     ofpbuf_uninit(&a);
-    printf("continue rejects: ok\n");
+    printf("continue punts: ok\n");
 }
 
 static void
@@ -371,11 +392,13 @@ test_output_terminal(void)
     /* Exactly one output. */
     ofpbuf_init(&a, 0);
     put_tag(&a, GF_TAG_OUTPUT);
-    CHECK_REJECT(build(&m, &a, GF_TAG_OUTPUT, &e), GF_HW_REJECT_OUTPUT_COUNT);
+    CHECK_PUNT(build(&m, &a, GF_TAG_OUTPUT, &e), &e,
+               GF_HW_REJECT_OUTPUT_COUNT);
     gf_hw_entry_uninit(&e);
     put_output(&a, 2);
     put_output(&a, 3);
-    CHECK_REJECT(build(&m, &a, GF_TAG_OUTPUT, &e), GF_HW_REJECT_OUTPUT_COUNT);
+    CHECK_PUNT(build(&m, &a, GF_TAG_OUTPUT, &e), &e,
+               GF_HW_REJECT_OUTPUT_COUNT);
     gf_hw_entry_uninit(&e);
     ofpbuf_uninit(&a);
     printf("output terminal: ok\n");
@@ -484,8 +507,8 @@ test_rejects(void)
     ofpbuf_init(&a, 0);
     put_ipv4(&a, 0, false, 0x28, 0xfc);
     put_output(&a, 2);
-    CHECK_REJECT(build(&m, &a, GF_TAG_OUTPUT, &e),
-                 GF_HW_REJECT_UNSUPPORTED_ACTION);
+    CHECK_PUNT(build(&m, &a, GF_TAG_OUTPUT, &e), &e,
+               GF_HW_REJECT_UNSUPPORTED_ACTION);
     gf_hw_entry_uninit(&e);
     ofpbuf_uninit(&a);
 
@@ -502,8 +525,8 @@ test_rejects(void)
         nl_msg_end_nested(&a, ofs);
     }
     put_output(&a, 2);
-    CHECK_REJECT(build(&m, &a, GF_TAG_OUTPUT, &e),
-                 GF_HW_REJECT_UNSUPPORTED_ACTION);
+    CHECK_PUNT(build(&m, &a, GF_TAG_OUTPUT, &e), &e,
+               GF_HW_REJECT_UNSUPPORTED_ACTION);
     gf_hw_entry_uninit(&e);
     ofpbuf_uninit(&a);
 
@@ -512,8 +535,8 @@ test_rejects(void)
     put_tag(&a, GF_TAG_OUTPUT);
     nl_msg_put_u32(&a, OVS_ACTION_ATTR_RECIRC, 1);
     put_output(&a, 2);
-    CHECK_REJECT(build(&m, &a, GF_TAG_OUTPUT, &e),
-                 GF_HW_REJECT_UNSUPPORTED_ACTION);
+    CHECK_PUNT(build(&m, &a, GF_TAG_OUTPUT, &e), &e,
+               GF_HW_REJECT_UNSUPPORTED_ACTION);
     gf_hw_entry_uninit(&e);
     ofpbuf_uninit(&a);
 
@@ -521,16 +544,32 @@ test_rejects(void)
     ofpbuf_init(&a, 0);
     put_tag(&a, GF_TAG_OUTPUT);
     put_output(&a, 2);
-    CHECK_REJECT(gf_hw_build_entry(&m, a.data, a.size - 2,
+    CHECK_PUNT(gf_hw_build_entry(&m, a.data, a.size - 2,
                                    &(struct gf_offload_info) {
                                        .is_gigaflow = true,
                                        .next_tag = GF_TAG_OUTPUT,
                                        .n_stages = N_STAGES },
-                                   &e),
-                 GF_HW_REJECT_MALFORMED_ACTION);
+                                   &e), &e,
+               GF_HW_REJECT_MALFORMED_ACTION);
     gf_hw_entry_uninit(&e);
     ofpbuf_uninit(&a);
-    printf("rejects: ok\n");
+    /* A provider that cannot express an accepted entry punts it: the
+     * position stays, the actions go. */
+    make_match(&m, htons(ETH_TYPE_IP), 3, 2, 7);
+    ofpbuf_init(&a, 0);
+    put_eth_src(&a);
+    put_tag(&a, GF_TAG_OUTPUT);
+    put_output(&a, 2);
+    CHECK_REJECT(build(&m, &a, GF_TAG_OUTPUT, &e), GF_HW_OK);
+    CHECK(e.kind == GF_HW_OUTPUT && e.has_rewrites);
+    gf_hw_entry_make_punt(&e, GF_HW_REJECT_HW_INSTALL);
+    CHECK_PUNT(GF_HW_OK, &e, GF_HW_REJECT_HW_INSTALL);
+    CHECK(e.group == gf_hw_stage_group(2));
+    CHECK(e.priority == gf_hw_entry_priority(7));
+    CHECK(e.start_tag == 3);
+    gf_hw_entry_uninit(&e);
+    ofpbuf_uninit(&a);
+    printf("rejects and punts: ok\n");
 }
 
 static void
@@ -579,6 +618,8 @@ struct gf_spec {
     ovs_be16 tp_dst;              /* 0: wildcard */
     uint32_t port;                /* OUTPUT entries */
     ovs_be16 set_tp_dst;          /* 0: no rewrite; else rewrite tp_dst */
+    bool punt;                    /* Hardware cannot express the actions:
+                                   * the mapper's actions get a RECIRC. */
 };
 
 #define SIM_MISS UINT32_MAX       /* packet goes to software */
@@ -840,11 +881,15 @@ hw_build(struct sim_rule *rules, const struct gf_spec *specs, size_t n_specs,
                 put_tcp_dst(&a, sp->set_tp_dst);
             }
             put_tag(&a, sp->next_tag);
+            if (sp->punt) {
+                nl_msg_put_u32(&a, OVS_ACTION_ATTR_RECIRC, 1);
+            }
             if (sp->next_tag == GF_TAG_OUTPUT) {
                 put_output(&a, sp->port);
             }
         }
         CHECK_REJECT(build(&m, &a, sp->next_tag, &e), GF_HW_OK);
+        CHECK(sp->punt == (e.kind == GF_HW_PUNT));
         ofpbuf_uninit(&a);
 
         memset(r, 0, sizeof *r);
@@ -869,10 +914,25 @@ hw_build(struct sim_rule *rules, const struct gf_spec *specs, size_t n_specs,
         case GF_HW_DROP:
             r->act = SIM_DROP;
             break;
+        case GF_HW_PUNT:
+            /* The fallback group is empty: the packet goes to software. */
+            r->act = SIM_JUMP;
+            r->jump_group = e.punt_group;
+            break;
         }
         gf_hw_entry_uninit(&e);
     }
     return n;
+}
+
+/* Hardware, then software for a packet that hardware hands to software. */
+static struct sim_res
+e2e_run(const struct sim_rule *rules, size_t n, const struct gf_spec *specs,
+        size_t n_specs, const struct flow *pkt, uint32_t arrival_reg)
+{
+    struct sim_res hw = hw_run(rules, n, pkt, arrival_reg);
+
+    return hw.verdict == SIM_MISS ? sw_run(specs, n_specs, &hw.pkt) : hw;
 }
 
 static struct flow
@@ -899,17 +959,17 @@ test_pipeline_vs_software(void)
      * rewrites in a terminal entry.  K rewrites mid-chain and nothing
      * continues it. */
     const struct gf_spec specs[] = {
-        /* A */ { 0, 1, 0, 2, htonl(0x0a000001), 0, 0, 0 },
-        /* B */ { 1, 1, 2, GF_TAG_OUTPUT, 0, htons(80), 2, 0 },
-        /* C */ { 1, 5, 0, GF_TAG_OUTPUT, 0, htons(80), 9, 0 },
+        /* A */ { 0, 1, 0, 2, htonl(0x0a000001), 0, 0, 0, false },
+        /* B */ { 1, 1, 2, GF_TAG_OUTPUT, 0, htons(80), 2, 0, false },
+        /* C */ { 1, 5, 0, GF_TAG_OUTPUT, 0, htons(80), 9, 0, false },
         /* D */ { 3, 1, 0, GF_TAG_OUTPUT, htonl(0x0a000003), 0, 7,
-                  htons(2222) },
-        /* E */ { 2, 1, 2, GF_TAG_DROP, 0, htons(81), 0, 0 },
-        /* F */ { 3, 1, 6, GF_TAG_OUTPUT, 0, 0, 5, 0 },
-        /* G */ { 1, 2, 0, GF_TAG_OUTPUT, 0, htons(80), 4, 0 },
-        /* H */ { 0, 1, 0, 4, htonl(0x0a000007), 0, 0, htons(8080) },
-        /* I */ { 2, 1, 4, GF_TAG_OUTPUT, 0, htons(8080), 6, 0 },
-        /* K */ { 0, 1, 0, 5, htonl(0x0a000008), 0, 0, htons(443) },
+                  htons(2222), false },
+        /* E */ { 2, 1, 2, GF_TAG_DROP, 0, htons(81), 0, 0, false },
+        /* F */ { 3, 1, 6, GF_TAG_OUTPUT, 0, 0, 5, 0, false },
+        /* G */ { 1, 2, 0, GF_TAG_OUTPUT, 0, htons(80), 4, 0, false },
+        /* H */ { 0, 1, 0, 4, htonl(0x0a000007), 0, 0, htons(8080), false },
+        /* I */ { 2, 1, 4, GF_TAG_OUTPUT, 0, htons(8080), 6, 0, false },
+        /* K */ { 0, 1, 0, 5, htonl(0x0a000008), 0, 0, htons(443), false },
     };
     const size_t n_specs = ARRAY_SIZE(specs);
     const struct flow pkts[] = {
@@ -987,6 +1047,35 @@ test_pipeline_vs_software(void)
     CHECK(hw_run(rules, n, &pkts[4], 2).verdict == 2);
     CHECK(sw_run(specs, n_specs, &pkts[4]).verdict == 9);
 
+    /* An entry that hardware cannot express.  C (stage 1, start tag 0)
+     * also matches A's packets, so A cannot just be left out of hardware:
+     * a packet that software gives to A would go on to stage 1 with TAG
+     * still 0 and hit C. */
+    {
+        struct gf_spec punted[ARRAY_SIZE(specs)];
+        struct sim_res e2e;
+
+        n = hw_build(rules, specs + 1, n_specs - 1, false);
+        CHECK(sw_run(specs, n_specs, &pkts[0]).verdict == 2);
+        CHECK(hw_run(rules, n, &pkts[0], 0).verdict == 9);
+
+        /* As a punt, A holds its position: the packet goes to software
+         * unmodified, and software gets it right.  Every packet, every
+         * register value, end to end. */
+        memcpy(punted, specs, sizeof specs);
+        punted[0].punt = true;
+        n = hw_build(rules, punted, n_specs, false);
+        hw = hw_run(rules, n, &pkts[0], 0);
+        CHECK(hw.verdict == SIM_MISS && !memcmp(&hw.pkt, &pkts[0], sizeof f));
+        for (size_t p = 0; p < ARRAY_SIZE(pkts); p++) {
+            sw = sw_run(specs, n_specs, &pkts[p]);
+            for (uint32_t r = 0; r < 256; r++) {
+                e2e = e2e_run(rules, n, specs, n_specs, &pkts[p], r);
+                CHECK(sim_res_equal(&e2e, &sw));
+            }
+        }
+    }
+
     printf("pipeline vs software: ok\n");
 }
 
@@ -996,7 +1085,7 @@ test_gigaflow_offload_main(int argc OVS_UNUSED, char *argv[] OVS_UNUSED)
     test_priorities();
     test_continue();
     test_continue_rewrites();
-    test_continue_rejects();
+    test_continue_punts();
     test_output_terminal();
     test_drop_terminal();
     test_rejects();

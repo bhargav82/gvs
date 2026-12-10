@@ -45,6 +45,12 @@ gf_hw_reject_to_string(enum gf_hw_reject r)
         return "unsupported action";
     case GF_HW_REJECT_MALFORMED_ACTION:
         return "malformed action";
+    case GF_HW_REJECT_HW_MATCH:
+        return "match not supported by hardware";
+    case GF_HW_REJECT_HW_ACTIONS:
+        return "actions not supported by hardware";
+    case GF_HW_REJECT_HW_INSTALL:
+        return "hardware rejected the rule";
     }
     return "unknown";
 }
@@ -188,6 +194,10 @@ gf_hw_build_entry(const struct match *match,
     e->match = *match;
     e->match.flow.nw_tos = 0;
     e->match.wc.masks.nw_tos = 0;
+    e->punt_group = gf_hw_fallback_group(gf->n_stages);
+
+    /* From here on the entry has a valid position: if its actions cannot be
+     * expressed, it becomes a punt (see gigaflow-offload.h). */
 
     if (gf->next_tag == GF_TAG_DROP) {
         /* The traversal ends in a drop: drop in hardware, as the original
@@ -203,32 +213,48 @@ gf_hw_build_entry(const struct match *match,
     written_tag = e->start_tag;
     r = strip_tag_write(actions, actions_len, &e->actions, &written_tag,
                         &n_outputs, &rewrites);
-    if (r != GF_HW_OK) {
-        return r;
+    if (r == GF_HW_OK && written_tag != gf->next_tag) {
+        r = GF_HW_REJECT_TAG_MISMATCH;
     }
-    if (written_tag != gf->next_tag) {
-        return GF_HW_REJECT_TAG_MISMATCH;
+    if (r == GF_HW_OK && gf->next_tag == GF_TAG_OUTPUT && n_outputs != 1) {
+        r = GF_HW_REJECT_OUTPUT_COUNT;
+    }
+    if (r == GF_HW_OK && gf->next_tag != GF_TAG_OUTPUT && n_outputs) {
+        r = GF_HW_REJECT_NONTERMINAL_OUTPUT;
+    }
+    if (r != GF_HW_OK) {
+        gf_hw_entry_make_punt(e, r);
+        return GF_HW_OK;
     }
     e->has_rewrites = rewrites;
 
     if (gf->next_tag == GF_TAG_OUTPUT) {
         e->kind = GF_HW_OUTPUT;
-        if (n_outputs != 1) {
-            return GF_HW_REJECT_OUTPUT_COUNT;
-        }
     } else {
         /* Rewrites run here, before the next stage, as in software and on
          * the original FPGA.  See "Partial miss" in gigaflow-offload.h. */
         e->kind = GF_HW_CONTINUE;
-        if (n_outputs) {
-            return GF_HW_REJECT_NONTERMINAL_OUTPUT;
-        }
         e->next_tag = gf->next_tag;
         /* Software continues with the next Gigaflow table, as does the
          * stage default.  After the last stage: the fallback. */
         e->next_group = gf_hw_stage_group(match->table_id) + 1;
     }
     return GF_HW_OK;
+}
+
+/* Turns an entry that gf_hw_build_entry() accepted into a punt, for
+ * 'reason': a provider calls this when it cannot express the entry's
+ * actions or the hardware rejects its rule.  The entry keeps its position
+ * (group, priority, start tag, match). */
+void
+gf_hw_entry_make_punt(struct gf_hw_entry *e, enum gf_hw_reject reason)
+{
+    e->kind = GF_HW_PUNT;
+    e->punt_reason = reason;
+    e->next_tag = 0;
+    e->next_group = 0;
+    e->has_rewrites = false;
+    ofpbuf_clear(&e->actions);
 }
 
 void

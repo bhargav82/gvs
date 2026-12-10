@@ -49,6 +49,15 @@
  * a drop) becomes a hardware DROP, as on the original FPGA.  Its actions are
  * not used.
  *
+ * Punts: every entry with a valid position in the pipeline (stage, priority,
+ * start tag) gets exactly one rule there.  If its actions cannot be
+ * expressed, the rule is a punt: the entry's match and tag, then JUMP to the
+ * empty fallback group, so the packet goes to software, which hits the
+ * entry.  Without it, hardware would go on to the next stage with the tag
+ * unchanged, and a later stage's entry with the same start tag could take a
+ * packet that software gives to this one.  Entries without a valid position
+ * (and non-IPv4 entries, which the root rule keeps out) get no rule.
+ *
  * This file has no DPDK dependency; the rte_flow emitter lives in
  * netdev-offload-dpdk.c.
  */
@@ -105,6 +114,7 @@ enum gf_hw_kind {
                          * JUMP(next_group). */
     GF_HW_OUTPUT,       /* Header rewrites, then OUTPUT. */
     GF_HW_DROP,         /* DROP. */
+    GF_HW_PUNT,         /* JUMP(punt_group): the packet goes to software. */
 };
 
 enum gf_hw_reject {
@@ -119,6 +129,10 @@ enum gf_hw_reject {
     GF_HW_REJECT_OUTPUT_COUNT,        /* OUTPUT entry needs exactly one. */
     GF_HW_REJECT_UNSUPPORTED_ACTION,
     GF_HW_REJECT_MALFORMED_ACTION,
+    /* Set by providers (gf_hw_entry_make_punt()). */
+    GF_HW_REJECT_HW_MATCH,            /* Provider cannot express the match. */
+    GF_HW_REJECT_HW_ACTIONS,          /* Provider cannot express actions. */
+    GF_HW_REJECT_HW_INSTALL,          /* Hardware rejected the rule. */
 };
 
 const char *gf_hw_reject_to_string(enum gf_hw_reject);
@@ -133,6 +147,11 @@ struct gf_hw_entry {
     uint8_t next_tag;
     uint32_t next_group;
 
+    /* GF_HW_PUNT: why the entry's actions are not in hardware, and the group
+     * to jump to (the fallback group). */
+    enum gf_hw_reject punt_reason;
+    uint32_t punt_group;
+
     /* The entry's match with the tag (the TOS byte) removed.  Everything
      * else is unchanged and still to be translated by the provider. */
     struct match match;
@@ -140,16 +159,19 @@ struct gf_hw_entry {
     /* The entry's ODP actions with the tag write removed, ready for the
      * provider's normal action parser: header rewrites, then for
      * GF_HW_OUTPUT one OUTPUT.  The provider appends SET_TAG and JUMP for
-     * GF_HW_CONTINUE.  Empty for GF_HW_DROP. */
+     * GF_HW_CONTINUE.  Empty for GF_HW_DROP and GF_HW_PUNT. */
     struct ofpbuf actions;
     bool has_rewrites;
 };
 
+/* Returns GF_HW_OK with 'kind' set, GF_HW_PUNT included, or the reason the
+ * entry gets no rule at all. */
 enum gf_hw_reject gf_hw_build_entry(const struct match *,
                                     const struct nlattr *actions,
                                     size_t actions_len,
                                     const struct gf_offload_info *,
                                     struct gf_hw_entry *);
+void gf_hw_entry_make_punt(struct gf_hw_entry *, enum gf_hw_reject reason);
 void gf_hw_entry_uninit(struct gf_hw_entry *);
 
 /* Per-port default rules.  They match any packet from the port, except the

@@ -2597,12 +2597,90 @@ out:
     return ret;
 }
 
-/* Installs one Gigaflow entry as a transfer rule in its stage group.  There
- * is no MARK+RSS fallback: an entry that cannot be offloaded stays in
- * software only.  A packet that would hit it then goes on to the next stage
- * in hardware with its tag unchanged.  If a later stage holds an entry with
- * the same start tag that also matches the packet, hardware hits that one
- * where software would hit the refused one.
+/* Turns Gigaflow offload off on 'netdev' until the next flush, because one
+ * of its entries cannot be given any rule at its position, so hardware
+ * could not keep software's precedence (see "Punts" in gigaflow-offload.h).
+ * The default rules are destroyed: with the root rule gone, every packet
+ * goes to software, and entries already installed become unreachable. */
+static void
+netdev_offload_dpdk_gf_disable(struct netdev *netdev, const char *why)
+{
+    struct netdev_offload_dpdk_data *data = offload_data_get(netdev);
+
+    if (!data) {
+        return;
+    }
+    ovs_mutex_lock(&data->gf_lock);
+    if (!data->gf_failed) {
+        VLOG_WARN_RL(&rl, "%s: %s; gigaflow offload is off on this port "
+                     "until the next flush", netdev_get_name(netdev), why);
+        netdev_offload_dpdk_gf_destroy_defaults__(netdev, data);
+        data->gf_failed = true;
+        data->gf_creation_tid = netdev_offload_thread_id();
+    }
+    ovs_mutex_unlock(&data->gf_lock);
+}
+
+static void
+reset_flow_actions(struct flow_actions *actions)
+{
+    free_flow_actions(actions);
+    memset(actions, 0, sizeof *actions);
+    ds_init(&actions->s_tnl);
+}
+
+/* Fills 'actions' for 'e'.  Returns 0, or -1 if the action parser cannot
+ * express the entry's rewrites or output ('actions' then needs a reset).
+ * Never fails for GF_HW_DROP and GF_HW_PUNT. */
+static int
+gf_hw_entry_to_actions(struct netdev *physdev, const struct gf_hw_entry *e,
+                       struct flow_actions *actions)
+{
+    switch (e->kind) {
+    case GF_HW_CONTINUE:
+        if (e->actions.size) {
+            /* Header rewrites, through the normal parser (which adds COUNT
+             * first and END last); they apply before the next stage's
+             * lookup, as in software. */
+            if (parse_flow_actions(physdev, actions, e->actions.data,
+                                   e->actions.size)) {
+                return -1;
+            }
+            ovs_assert(actions->cnt
+                       && actions->actions[actions->cnt - 1].type
+                          == RTE_FLOW_ACTION_TYPE_END);
+            actions->cnt--;
+        } else {
+            add_count_action(actions);
+        }
+        add_gigaflow_set_tag_action(actions, e->next_tag);
+        add_jump_action(actions, e->next_group);
+        break;
+    case GF_HW_OUTPUT:
+        /* Header rewrites and the output, via the normal parser (which also
+         * adds COUNT and END). */
+        return parse_flow_actions(physdev, actions, e->actions.data,
+                                  e->actions.size) ? -1 : 0;
+    case GF_HW_DROP:
+        add_count_action(actions);
+        add_flow_action(actions, RTE_FLOW_ACTION_TYPE_DROP, NULL);
+        break;
+    case GF_HW_PUNT:
+        /* The fallback group is empty: the packet misses there and goes to
+         * software. */
+        add_count_action(actions);
+        add_jump_action(actions, e->punt_group);
+        break;
+    }
+    add_flow_action(actions, RTE_FLOW_ACTION_TYPE_END, NULL);
+    return 0;
+}
+
+/* Installs one Gigaflow entry as a transfer rule in its stage group, or a
+ * punt in its place if its actions cannot be expressed or the hardware
+ * rejects them (see "Punts" in gigaflow-offload.h).  There is no MARK+RSS
+ * fallback.  If not even a punt can be installed, Gigaflow offload is
+ * turned off on the port (netdev_offload_dpdk_gf_disable()).
  * On failure returns NULL and stores an errno in '*errp'. */
 static struct ufid_to_rte_flow_data *
 netdev_offload_dpdk_add_gigaflow(struct netdev *netdev,
@@ -2639,9 +2717,10 @@ netdev_offload_dpdk_add_gigaflow(struct netdev *netdev,
     }
 
     if (parse_flow_match(netdev, info->orig_in_port, &patterns, &e.match)) {
-        VLOG_DBG_RL(&rl, "%s: gigaflow ufid "UUID_FMT" stays in software: "
-                    "match not supported", netdev_get_name(netdev),
-                    UUID_ARGS((struct uuid *) ufid));
+        /* Not even a punt can hold this entry's position. */
+        netdev_offload_dpdk_gf_disable(patterns.physdev
+                                       ? patterns.physdev : netdev,
+                                       "gigaflow entry match not supported");
         goto out;
     }
     /* parse_flow_match() terminated the pattern; put the tag before END. */
@@ -2652,48 +2731,10 @@ netdev_offload_dpdk_add_gigaflow(struct netdev *netdev,
     add_gigaflow_tag_item(&patterns, e.start_tag);
     add_flow_pattern(&patterns, RTE_FLOW_ITEM_TYPE_END, NULL, NULL, NULL);
 
-    switch (e.kind) {
-    case GF_HW_CONTINUE:
-        if (e.actions.size) {
-            /* Header rewrites, through the normal parser (which adds COUNT
-             * first and END last); they apply before the next stage's
-             * lookup, as in software. */
-            if (parse_flow_actions(patterns.physdev, &actions,
-                                   e.actions.data, e.actions.size)) {
-                VLOG_DBG_RL(&rl, "%s: gigaflow ufid "UUID_FMT" stays in "
-                            "software: actions not supported",
-                            netdev_get_name(netdev),
-                            UUID_ARGS((struct uuid *) ufid));
-                goto out;
-            }
-            ovs_assert(actions.cnt
-                       && actions.actions[actions.cnt - 1].type
-                          == RTE_FLOW_ACTION_TYPE_END);
-            actions.cnt--;
-        } else {
-            add_count_action(&actions);
-        }
-        add_gigaflow_set_tag_action(&actions, e.next_tag);
-        add_jump_action(&actions, e.next_group);
-        add_flow_action(&actions, RTE_FLOW_ACTION_TYPE_END, NULL);
-        break;
-    case GF_HW_OUTPUT:
-        /* Header rewrites and the output, via the normal parser (which also
-         * adds COUNT and END). */
-        if (parse_flow_actions(patterns.physdev, &actions,
-                               e.actions.data, e.actions.size)) {
-            VLOG_DBG_RL(&rl, "%s: gigaflow ufid "UUID_FMT" stays in "
-                        "software: actions not supported",
-                        netdev_get_name(netdev),
-                        UUID_ARGS((struct uuid *) ufid));
-            goto out;
-        }
-        break;
-    case GF_HW_DROP:
-        add_count_action(&actions);
-        add_flow_action(&actions, RTE_FLOW_ACTION_TYPE_DROP, NULL);
-        add_flow_action(&actions, RTE_FLOW_ACTION_TYPE_END, NULL);
-        break;
+    if (gf_hw_entry_to_actions(patterns.physdev, &e, &actions)) {
+        reset_flow_actions(&actions);
+        gf_hw_entry_make_punt(&e, GF_HW_REJECT_HW_ACTIONS);
+        gf_hw_entry_to_actions(patterns.physdev, &e, &actions);
     }
 
     /* The port's default rules make the stage groups reachable. */
@@ -2703,7 +2744,7 @@ netdev_offload_dpdk_add_gigaflow(struct netdev *netdev,
         goto out;
     }
 
-    {
+    for (;;) {
         const struct rte_flow_attr attr = {
             .group = e.group,
             .priority = e.priority,
@@ -2713,17 +2754,33 @@ netdev_offload_dpdk_add_gigaflow(struct netdev *netdev,
 
         flow = netdev_offload_dpdk_flow_create(patterns.physdev, &attr,
                                                &patterns, &actions, &error);
+        if (flow || e.kind == GF_HW_PUNT) {
+            break;
+        }
+        reset_flow_actions(&actions);
+        gf_hw_entry_make_punt(&e, GF_HW_REJECT_HW_INSTALL);
+        gf_hw_entry_to_actions(patterns.physdev, &e, &actions);
     }
     if (!flow) {
+        netdev_offload_dpdk_gf_disable(patterns.physdev,
+                                       "failed to install a gigaflow punt "
+                                       "rule");
         *errp = EIO;
         goto out;
     }
     *errp = 0;
     flows_data = ufid_to_rte_flow_associate(ufid, netdev, patterns.physdev,
                                             flow, true);
-    VLOG_DBG("%s/%s: installed gigaflow flow %p by ufid "UUID_FMT,
-             netdev_get_name(netdev), netdev_get_name(patterns.physdev), flow,
-             UUID_ARGS((struct uuid *) ufid));
+    if (e.kind == GF_HW_PUNT) {
+        VLOG_DBG("%s/%s: installed gigaflow punt %p by ufid "UUID_FMT": %s",
+                 netdev_get_name(netdev), netdev_get_name(patterns.physdev),
+                 flow, UUID_ARGS((struct uuid *) ufid),
+                 gf_hw_reject_to_string(e.punt_reason));
+    } else {
+        VLOG_DBG("%s/%s: installed gigaflow flow %p by ufid "UUID_FMT,
+                 netdev_get_name(netdev), netdev_get_name(patterns.physdev),
+                 flow, UUID_ARGS((struct uuid *) ufid));
+    }
 
 out:
     free_flow_patterns(&patterns);

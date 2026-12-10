@@ -1536,8 +1536,8 @@ netdev_dummy_gf_ensure_defaults(struct netdev_dummy *dev, uint8_t n_stages)
     return true;
 }
 
-/* Builds the hardware rule for a Gigaflow entry and describes it in 'ds'.
- * Returns true if the entry can be offloaded. */
+/* Builds the hardware rule for a Gigaflow entry, a punt included, and
+ * describes it in 'ds'.  Returns false if the entry gets no rule. */
 static bool
 netdev_dummy_gf_build(struct netdev_dummy *dev, struct ds *ds,
                       const struct match *match,
@@ -1573,6 +1573,10 @@ netdev_dummy_gf_build(struct netdev_dummy *dev, struct ds *ds,
             break;
         case GF_HW_DROP:
             ds_put_cstr(ds, " -> drop");
+            break;
+        case GF_HW_PUNT:
+            ds_put_format(ds, " -> punt jump %"PRIu32" (%s)", e.punt_group,
+                          gf_hw_reject_to_string(e.punt_reason));
             break;
         }
         ok = true;

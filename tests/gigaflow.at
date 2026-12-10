@@ -6,10 +6,10 @@ AT_CHECK([ovstest test-gigaflow-offload], [0], [dnl
 priorities: ok
 continue: ok
 continue rewrites: ok
-continue rejects: ok
+continue punts: ok
 output terminal: ok
 drop terminal: ok
-rejects: ok
+rejects and punts: ok
 layout: ok
 pipeline vs software: ok
 ])
